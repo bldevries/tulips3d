@@ -22,6 +22,8 @@ from time import time
 def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_step=30.0, verbose_timing=False):#, \settings, 
     '''Make the geometry for a pie cut from the star'''
 
+    print("MAKE STAR!!!!!")
+
     #phi_start, phi_end = 0., 2*np.pi/pie_fraction
 
     print("** Making an empty to parent to, name=", ob_name)
@@ -41,6 +43,11 @@ def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_st
     sphere.select_set(True)
     sphere["pie_type"] = "outer_sph"
 
+    # print("** Making the roche lobe")
+    # RL_sphere = make_rochelobe_sphere(ob_name+"_rochelobe_sph", R)
+    # RL_sphere.select_set(True)
+    # RL_sphere["pie_type"] = "rochelobe"
+
     print("** Making side 1!")
     pie1 = make_pie_side(ob_name+"_pie1", R, nr_R, nr_Th, verbose_timing=verbose_timing)
     pie1.rotation_euler[2] = 0#phi_start
@@ -55,6 +62,8 @@ def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_st
     bool_cut.select_set(True)
     pie1.select_set(True)
     pie2.select_set(True)
+    sphere.select_set(True)
+    # RL_sphere.select_set(True)
     bpy.context.view_layer.objects.active = empty
     bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
     bpy.ops.object.select_all(action='DESELECT')
@@ -203,6 +212,27 @@ def make_pie_side(ob_name, R, nr_R, nr_Th, verbose_timing=False):
 
 
     return ob
+
+
+# ######################################################
+# Make roche lobe
+# ######################################################
+def make_rochelobe_sphere(ob_name, R):
+    # 1. Create a UV Sphere
+    bpy.ops.mesh.primitive_uv_sphere_add(
+        radius=R,
+        location=(0, 0, 0),
+        segments=32,
+        ring_count=16
+    )
+    sphere = bpy.context.active_object
+    sphere.name = ob_name
+
+    # 2. Shade the sphere smooth
+    bpy.ops.object.shade_smooth()
+
+    return sphere
+
 
 # ######################################################
 # Make star outside

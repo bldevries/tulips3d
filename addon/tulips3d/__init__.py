@@ -74,12 +74,16 @@ key_DataPrepTulips3D_data_t = "data_t"
 key_DataPrepTulips3D_data_t_Teff = "logTeff"
 
 key_DataPrepTulips3D_data_r_max = "data_r_max"
+key_DataPrepTulips3D_data_r_max_Rsun = "data_r_max"
 
 key_DataPrepTulips3D_dir_structure = "dir_structure"
 key_DataPrepTulips3D_texture_dir = "texture_dir"
 key_DataPrepTulips3D_data_t_r_filename = "dir_structure_data_t_r_filename"
 key_DataPrepTulips3D_chem_abun_filename = "dir_structure_chem_abun_filename"
 key_DataPrepTulips3D_data_t_filename_and_max = "dir_structure_data_t_filename_and_max"
+
+key_DataPrepTulips3D_is_binary = "is_binary"
+key_DataPrepTulips3D_binary_nr = "binary_nr"
 
 # ######################################################
 #
@@ -94,9 +98,9 @@ def load_from_pickle(filepath):
 # ######################################################
 # OPERATOR: READ DIR
 # ######################################################
-class tulips3d_read_dir(bpy.types.Operator):
-    """Operator to add Tulips3D geometry"""
-    bl_idname = "object.tulips3d_read_dir"
+class tulips3d_create_star_profile_pie(bpy.types.Operator):
+    """Operator to add Tulips3D star pie with profile data"""
+    bl_idname = "object.tulips3d_create_star_profile_pie"
     bl_label = "Read in Tulips3D directory"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -117,11 +121,17 @@ class tulips3d_read_dir(bpy.types.Operator):
             )
 
         print()
-        # print(d.)
+        print(d.keys())
+        print(d['prof_labels'])
         print()
 
+        for i, v in enumerate(d.items()):
+            print(i, v)
+
+        print("zdcdsfad")
+
         for i, (k, v) in enumerate(d.items()):
-            print(i, k)
+            print(i, k, v)
             ob[k] = v
 
         for sub_ob in ob.children:
@@ -130,7 +140,10 @@ class tulips3d_read_dir(bpy.types.Operator):
             print(d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max].keys())
             text_dir = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_texture_dir]
             text_path = os.path.join(directory, text_dir)
-            Rmax_exr_filename = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max]["Rmax"]["filename"]
+            
+            rmax_units_label = "Rmax" #"Rmax"
+            Rmax_exr_filename = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max][rmax_units_label]["filename"]
+            Rmax_exr_max_val = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max][rmax_units_label]["max_value"]
             Rmax_exr_path = os.path.join(text_path, Rmax_exr_filename)
             print(os.path.isfile(Rmax_exr_path), Rmax_exr_path)
             
@@ -144,23 +157,42 @@ class tulips3d_read_dir(bpy.types.Operator):
             star_radius_attr_name = "StarRadiusAttribute"
             Teff_attr_name = "TeffAttribute"
             if sub_ob["pie_type"] == "pie":
-                generate_nodes.add_geo_nodes(sub_ob, \
-                    radius_texture_path=Rmax_exr_path, teff_texture_path=Teff_exr_path,\
+                generate_nodes.add_geo_nodes_profile(sub_ob, \
+                    radius_texture_path=Rmax_exr_path, texture_max_value=Rmax_exr_max_val, teff_texture_path=Teff_exr_path,\
                     star_radius_attr_name=star_radius_attr_name, \
                     Teff_attr_name=Teff_attr_name)
                 material_name = ob.name+"_"+sub_ob.name+"_mat"
                 sub_ob.data.materials.append(
-                    generate_nodes.create_material_data_t_r(material_name, data_texture_path=profile_path))
+                    generate_nodes.create_material_profile(material_name, data_texture_path=profile_path))
             elif sub_ob["pie_type"] == "outer_sph":
-                generate_nodes.add_geo_nodes(sub_ob, \
-                    radius_texture_path=Rmax_exr_path, teff_texture_path=Teff_exr_path,\
+                generate_nodes.add_geo_nodes_profile(sub_ob, \
+                    radius_texture_path=Rmax_exr_path, texture_max_value=Rmax_exr_max_val, teff_texture_path=Teff_exr_path,\
                     star_radius_attr_name=star_radius_attr_name, \
                     Teff_attr_name=Teff_attr_name)
                 material_name = ob.name+"_"+sub_ob.name+"_Teff_mat"
                 sub_ob.data.materials.append(
-                    generate_nodes.create_material_Teff(material_name, color_attr_name=Teff_attr_name))
-            
-                # !!!! ! Teff coloring using  new create_material_data_t
+                    generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name))
+            # elif sub_ob["pie_type"] == "rochelobe":
+
+            #     star_nr = d[key_DataPrepTulips3D_binary_nr]
+            #     RL_exr_filename = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max]["rl_"+star_nr]["filename"]
+            #     RL_exr_max_value = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max]["rl_"+star_nr]["max_value"]
+            #     RL_exr_path = os.path.join(text_path, RL_exr_filename)
+            #     print(os.path.isfile(RL_exr_path), RL_exr_path)
+
+            #     mdot_exr_filename = d[key_DataPrepTulips3D_dir_structure][key_DataPrepTulips3D_data_t_filename_and_max]["log_abs_mdot"]["filename"]
+            #     mdot_exr_path = os.path.join(text_path, mdot_exr_filename)
+            #     print(os.path.isfile(mdot_exr_path), mdot_exr_path)
+
+            #     generate_nodes.add_geo_nodes_profile(sub_ob, \
+            #         radius_texture_path=RL_exr_path, texture_max_value=RL_exr_max_value, teff_texture_path=mdot_exr_path,\
+            #         star_radius_attr_name=star_radius_attr_name, \
+            #         Teff_attr_name="Mdot_attr")
+            #     material_name = ob.name+"_"+sub_ob.name+"_rochelobe_mat"
+            #     sub_ob.data.materials.append(
+            #         generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, transparency=0.85))
+
+            #     # !!!! ! Teff coloring using  new create_material_data_t
 
         return {'FINISHED'}
     # return {'CANCELLED'}
@@ -224,8 +256,8 @@ def update_profile(scene, context):
             profile_path2 = get_profile_texture_path(ob.parent, directory, selected_profile)
             print("Update succes: ", generate_nodes.update_material(mat, profile_path2))
 
-def mesaDataProfTime_update(scene, context):
-    print("mesaDataProfTime_update not implemented yet")
+# def mesaDataProfTime_update(scene, context):
+#     print("mesaDataProfTime_update not implemented yet")
     # print("** mesaDataProfTime_update", context)#.selected_objects)
     # selected_time_index = context.object.mesaProfileTime
     # selected = context.selected_objects
@@ -319,7 +351,7 @@ class VIEW3D_PT_tulips3d_read_dir_panel(bpy.types.Panel):
         col.prop(settings, "dir_path_data1d")
 
         col.separator()
-        col.operator("object.tulips3d_read_dir", icon='MESH_CUBE')
+        col.operator("object.tulips3d_create_star_profile_pie", icon='MESH_CUBE')
 
 class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
     """ 3D viewport Sidebar panel """
@@ -347,9 +379,9 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                     col.label(text = "MESA Profile: ")
                     col.prop(ob, "mesaProfileEnum")
 
-                    col.separator(factor=1.0, type='LINE')
-                    col.label(text = "MESA time index: ")
-                    col.prop(ob, "mesaProfileTime")
+                    # col.separator(factor=1.0, type='LINE')
+                    # col.label(text = "MESA time index: ")
+                    # col.prop(ob, "mesaProfileTime")
                 
                 if context.object['pie_type'] == "master":
                     col.separator(factor=1.0, type='LINE')
@@ -361,7 +393,7 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
 # ######################################################
 classes = (
     Tulips3DSettingsUI,
-    tulips3d_read_dir,
+    tulips3d_create_star_profile_pie,
     VIEW3D_PT_tulips3d_read_dir_panel,
     SIDEBAR_PT_tulips3d_panel,
 )
@@ -381,11 +413,11 @@ def register():
         items=get_prof_enum,\
         update=update_profile)#mesaDataProfEnum_update)
 
-    bpy.types.Object.mesaProfileTime = bpy.props.IntProperty(name="", step=1, default=0, min=0, description="int time index",\
-        update=mesaDataProfTime_update)
+    # bpy.types.Object.mesaProfileTime = bpy.props.IntProperty(name="", step=1, default=0, min=0, description="int time index",\
+    #     update=mesaDataProfTime_update)
 
-    bpy.types.Object.mesaAniStep = bpy.props.IntProperty(name="", step=1, default=1, min=0, max=1500, description="time_index step per frame",\
-        update=mesaDataProfTime_update)
+    # bpy.types.Object.mesaAniStep = bpy.props.IntProperty(name="", step=1, default=1, min=0, max=1500, description="time_index step per frame",\
+    #     update=mesaDataProfTime_update)
 
 def unregister():
     # Remove the property first

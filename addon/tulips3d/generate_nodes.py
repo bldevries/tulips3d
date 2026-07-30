@@ -3,33 +3,25 @@ import bpy
 import math
 import os
 
-# ######################################################
-#
-# ######################################################
-def load_texture(texture_path):
-    '''Loads a texture into an image'''
-    
-    if texture_path:
-        if texture_path in bpy.data.images:
-            img = bpy.data.images[texture_path]
-            print("✓ Image loaded ", img)
-        else:
-            try:
-                img = bpy.data.images.load(texture_path)
-                # img.colorspace_settings.name = 'Non-Color'
-                if hasattr(img, 'use_float'):
-                    img.use_float = True
-                print("✓ Image loaded ", img)
-            except Exception as e:
-                print(f"Warning: Could not load image: {e}")
-                img = None
-                return img
-    return img
 
 # ######################################################
-#
 # ######################################################
-def add_geo_nodes(obj, radius_texture_path, teff_texture_path, nr_of_files=498, \
+# BINARY SYSTEM MATERIAL AND GEO NODES
+# ######################################################
+# ######################################################
+
+# ######################################################
+# ######################################################
+# SINGLE STAR PROFILE MATERIAL AND GEO NODES
+# ######################################################
+# ######################################################
+
+# ######################################################
+# Geometry nodes to add to the profile pies and outer
+# pie shell
+# ######################################################
+def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_texture_path, \
+                    scale_radius=1, nr_of_files=498, \
                     star_radius_attr_name = "StarRadiusAttribute",\
                     Teff_attr_name = "TeffAttribute"\
                     ):
@@ -106,13 +98,20 @@ def add_geo_nodes(obj, radius_texture_path, teff_texture_path, nr_of_files=498, 
 
     # Radius texture and image node
     radius_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
-    radius_texture_node.location = (-600,-400)
+    radius_texture_node.location = (-700,-400)
     image_node = node_group.nodes.new("GeometryNodeInputImage")
     image_node.location = (-1000,-400)
     image_node.image = img_R
 
     sep_radius_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
-    sep_radius_text_node.location = (-200, -400)
+    sep_radius_text_node.location = (-400, -400)
+
+    # HERE SCALE WITH THE MAX VALUE!
+    scale_radius_math_node = node_group.nodes.new("ShaderNodeMath")
+    scale_radius_math_node.location = (-200, -400)
+    scale_radius_math_node.operation="MULTIPLY"
+    scale_radius_math_node.inputs[1].default_value = texture_max_value*scale_radius
+
 
     combine_radius_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
     combine_radius_text_node.location = (0,-400)
@@ -134,10 +133,11 @@ def add_geo_nodes(obj, radius_texture_path, teff_texture_path, nr_of_files=498, 
     link_image_RscaleText = links.new(image_node.outputs[0], radius_texture_node.inputs[0])
     link_image_TeffText = links.new(image_node_Teff.outputs[0], Teff_texture_node.inputs[0])
     link_RscaleText_sepXYZ = links.new(radius_texture_node.outputs[0], sep_radius_text_node.inputs[0])
-    link_sepXYZ_combX = links.new(sep_radius_text_node.outputs[0], combine_radius_text_node.inputs[0])
-    link_sepXYZ_combY = links.new(sep_radius_text_node.outputs[0], combine_radius_text_node.inputs[1])
-    link_sepXYZ_combZ = links.new(sep_radius_text_node.outputs[0], combine_radius_text_node.inputs[2])
-    link_sepXYZ_combZ = links.new(combine_radius_text_node.outputs[0], scale_transform_node.inputs[4])
+    link_sepXYZ_scaleR = links.new(sep_radius_text_node.outputs[0], scale_radius_math_node.inputs[0])
+    link_scaleR_combX = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[0])
+    link_scaleR_combY = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[1])
+    link_scaleR_combZ = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[2])
+    link_combXYZ_scaleTrans = links.new(combine_radius_text_node.outputs[0], scale_transform_node.inputs[4])
 
 
     # SAVING THE STAR RADIUS AS ATTRIBUTE
@@ -189,9 +189,9 @@ def add_geo_nodes(obj, radius_texture_path, teff_texture_path, nr_of_files=498, 
     link_Teff_storeTeff = links.new(Teff_texture_node.outputs[0], store_Teff_node.inputs[3])
     
 # ######################################################
-#
+# Materials/Shader to add profiles to the sides of pies
 # ######################################################
-def create_material_data_t_r(name, data_texture_path, nr_of_files=498):
+def create_material_profile(name, data_texture_path, nr_of_files=498):
     '''Creates a material with shader nodes to color the pie sides. Works
     for the regular data_t_r profile labels (like en, logT, etc)'''
 
@@ -307,9 +307,9 @@ def create_material_data_t_r(name, data_texture_path, nr_of_files=498):
     return mat
 
 # ######################################################
-#
+# Update the material/shader profile used to color a pie side
 # ######################################################
-def update_material(mat, data_texture_path):
+def update_material_profile(mat, data_texture_path):
     '''Updates a material with another texture file. Works for both data_t_r profile
     data as well as the chemical profiles'''
     nodes = mat.node_tree.nodes
@@ -322,11 +322,10 @@ def update_material(mat, data_texture_path):
             nodes['Image Texture'].image = img
             return True
     return False
-
 # ######################################################
-#
+# Create material/shader for the outside shell of a pie
 # ######################################################
-def create_material_Teff(name, color_attr_name="TeffAttribute"):
+def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparency=0.0):
     mat = bpy.data.materials.new(name)
     mat.blend_method = 'BLEND' # Alpha Blend, Render polygon transparent, depending on alpha channel of the texture.
     mat.use_nodes = True
@@ -346,14 +345,55 @@ def create_material_Teff(name, color_attr_name="TeffAttribute"):
     node_emission.inputs[1].default_value = 0.5
     node_emission.location = -100, 150
 
+    node_trans = nodes.new(type='ShaderNodeBsdfTransparent')#ShaderNodeBsdfDiffuse')
+    node_trans.inputs[1].default_value = 0.5
+    node_trans.location = -100, -50
+
+    node_mix = nodes.new(type='ShaderNodeMixShader')#ShaderNodeBsdfDiffuse')
+    node_mix.inputs[0].default_value = transparency
+    node_mix.location = 200, 150
+
     # Output
     node_output = nodes.new(type='ShaderNodeOutputMaterial')
-    node_output.location = 200, 150
+    node_output.location = 400, 150
 
     links = mat.node_tree.links
 
-    link_emm_out = links.new(node_emission.outputs[0], node_output.inputs[0])
     link_vertexcol_emm = links.new(node_ver_col.outputs[0], node_emission.inputs[0])
+    link_emm_out = links.new(node_emission.outputs[0], node_mix.inputs[1])
+    link_trans_out = links.new(node_trans.outputs[0], node_mix.inputs[2])
+    link_mix_out = links.new(node_mix.outputs[0], node_output.inputs[0])
 
     return mat
 
+
+
+
+# ######################################################
+# ######################################################
+# HELPER FUNCTIONS
+# ######################################################
+# ######################################################
+
+# ######################################################
+# Loading a texture into an image
+# ######################################################
+def load_texture(texture_path):
+    '''Loads a texture into an image'''
+    
+    if texture_path:
+        if texture_path in bpy.data.images:
+            img = bpy.data.images[texture_path]
+            print("✓ Image loaded ", img)
+        else:
+            try:
+                img = bpy.data.images.load(texture_path)
+                # img.colorspace_settings.name = 'Non-Color'
+                if hasattr(img, 'use_float'):
+                    img.use_float = True
+                print("✓ Image loaded ", img)
+            except Exception as e:
+                print(f"Warning: Could not load image: {e}")
+                img = None
+                return img
+    return img
