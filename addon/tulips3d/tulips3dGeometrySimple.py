@@ -1,30 +1,87 @@
-
-# if "bpy" in locals():
-#     import importlib
-#     importlib.reload(colormodels)
-# else:
-#     from . import colormodels
-
 import bpy
 import bmesh
-
 import numpy as np
 import math
 import sys
 from time import time
-# import matplotlib.pyplot as plt
-# from matplotlib.colors import ListedColormap, to_rgb
-# from matplotlib.colors import Normalize, LogNorm
-# from scipy.interpolate import interp1d
 
 
+def delete_existing_object(ob_name):
+    '''If an object named ob_name already exists, deletes it and purges any
+    now-unused mesh/material/texture/image data-blocks it leaves behind. Call
+    this before creating a same-named object, so re-running a creation operator
+    (e.g. after pointing the addon at a different resolution/dataset) replaces
+    the old object instead of leaving it behind as a stale duplicate under a
+    Blender-auto-suffixed name (ob_name.001, .002, ...) - which is exactly what
+    used to happen for spheres (make_sphere/make_outside_star_pie), unlike the
+    pie-side meshes which already had this check.'''
+    if ob_name in bpy.data.objects:
+        print("Deleting old object")
+        bpy.ops.object.select_all(action='DESELECT')
+        bpy.data.objects[ob_name].select_set(True)
+        bpy.ops.object.delete()
 
-def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_step=30.0, verbose_timing=False):#, \settings, 
+        for block in bpy.data.meshes:
+            if block.users == 0:
+                bpy.data.meshes.remove(block)
+        for block in bpy.data.materials:
+            if block.users == 0:
+                bpy.data.materials.remove(block)
+        for block in bpy.data.textures:
+            if block.users == 0:
+                bpy.data.textures.remove(block)
+        for block in bpy.data.images:
+            if block.users == 0:
+                bpy.data.images.remove(block)
+
+
+def make_star_and_rochelobe(ob_name, R, nr_R, nr_Th, \
+                            phi_start = 0.0, phi_step=30.0, verbose_timing=False,\
+                            rochelobe_x_sign=1.0, rochelobe_n_theta=24, rochelobe_n_phi=24):
+    '''Make the geometry for a full star and its rochelobe. rochelobe_x_sign
+    (see make_roche_lobe_curve) must be +1.0 for star 1, -1.0 for star 2 -
+    getting this wrong points the Roche lobe's teardrop tip away from the
+    companion instead of toward it.
+
+    rochelobe_n_theta/rochelobe_n_phi MUST match the actual resolution the
+    Roche-lobe shape texture was baked at (the dir_structure entry's
+    "n_theta"/"n_phi", NOT a hardcoded guess) - a mismatch here was a real
+    bug (Ben: "the two parts of the L1 equipotential do not always
+    connect"): the two stars' tube tips are each positioned via a live,
+    per-frame tangent-frame computation in geometry nodes that looks up
+    NEIGHBOURING path points by index, using shape_n_theta/shape_n_phi
+    (passed to add_geo_nodes_profile, read from the actual baked data) to
+    figure out how many path points exist and where the loop wraps. If the
+    MESH itself was built with a different (stale, hardcoded-default)
+    n_theta - as it always was, since make_star_and_rochelobe never took an
+    n_theta param and __init__.py's mesh-building always ran before the
+    baked resolution was even read from the pickle - that neighbour lookup
+    silently used the WRONG path length, most visibly wrong right at the
+    ends of the path (the theta=0 tip, exactly at the L1 point each
+    star's lobe is supposed to touch) - producing a visible gap instead of
+    the two tips meeting exactly, especially unavoidable once the baked
+    resolution (128, up from an original 24) diverged so far from the
+    mesh's stale hardcoded 24.'''
+
+    print("** Making the roche lobe")
+    star_sphere = make_sphere(ob_name+"_star_sph", R)
+    star_sphere.select_set(True)
+    star_sphere["pie_type"] = "star_sph"
+
+    print("** Making the roche lobe")
+    RL_sphere = make_roche_lobe_curve(ob_name+"_rochelobe_sph", n_theta=rochelobe_n_theta, \
+                                       n_phi=rochelobe_n_phi, x_sign=rochelobe_x_sign)
+    RL_sphere.select_set(True)
+    RL_sphere["pie_type"] = "rochelobe_sph"
+
+    return star_sphere, RL_sphere
+
+
+def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, \
+                    phi_start = 0.0, phi_step=30.0, verbose_timing=False):
     '''Make the geometry for a pie cut from the star'''
 
     print("MAKE STAR!!!!!")
-
-    #phi_start, phi_end = 0., 2*np.pi/pie_fraction
 
     print("** Making an empty to parent to, name=", ob_name)
     bpy.ops.object.empty_add(type="PLAIN_AXES")
@@ -39,14 +96,9 @@ def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_st
     bool_cut["pie_type"] = "bool_cut"
 
     print("** Making the outer sphere")
-    sphere = make_outside_star_pie(ob_name+"_outer_sph", R, bool_cut, texture_path)
+    sphere = make_outside_star_pie(ob_name+"_outer_sph", R, bool_cut, texture_path, nr_R=nr_R)
     sphere.select_set(True)
     sphere["pie_type"] = "outer_sph"
-
-    # print("** Making the roche lobe")
-    # RL_sphere = make_rochelobe_sphere(ob_name+"_rochelobe_sph", R)
-    # RL_sphere.select_set(True)
-    # RL_sphere["pie_type"] = "rochelobe"
 
     print("** Making side 1!")
     pie1 = make_pie_side(ob_name+"_pie1", R, nr_R, nr_Th, verbose_timing=verbose_timing)
@@ -76,8 +128,6 @@ def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, phi_start = 0.0, phi_st
     bool_cut.hide_render = True
     # Optional: Also hide selection in viewport (greyed out)
     bool_cut.hide_select = True 
-
-    # NOW I NEED TO FIX THE LINKING IN THE ADD ON SO THAT YOU CAN CONTROL THE PIE DATA!!!!! 4may26
 
     return empty
 
@@ -154,15 +204,6 @@ def make_pie_side(ob_name, R, nr_R, nr_Th, verbose_timing=False):
     mesh = bpy.data.meshes.new(mesh_name)
     ob = bpy.data.objects.new(ob_name, mesh)
 
-    # # # To add vertex colors we add a material to the mesh
-    # if verbose_timing: _ = time()
-    # if material_name:
-    #     if material_name in bpy.data.materials:
-    #          mesh.materials.append(bpy.data.materials[material_name])
-    #     else:
-    #          mesh.materials.append(create_material(material_name))#
-    # if verbose_timing: print("Timing, pie, material", time()-_)
-
     # Add the verts to the mesh. [] and [] are
     # empty lists saying that we do not have 
     # edges and faces.
@@ -178,20 +219,9 @@ def make_pie_side(ob_name, R, nr_R, nr_Th, verbose_timing=False):
     # it in the 'Outliner'
     bpy.context.collection.objects.link(ob)
 
-    # The link between the vertex and its index into the radial MESA data we save the 
-    # vert_col_radial_index into an attribute
-    # attribute = mesh.attributes.new(name="vert_col_radial_index", type="INT", domain="POINT")
-    # attribute_values = [vert_col_radial_index[i] for i in range(len(mesh.vertices))]
-    # attribute.data.foreach_set("value", attribute_values)
-
-    # # Th index in order to later figure it out
-    # attribute = mesh.attributes.new(name="vert_col_th_index", type="INT", domain="POINT")
-    # attribute_values = [vert_col_th_index[i] for i in range(len(mesh.vertices))]
-    # attribute.data.foreach_set("value", attribute_values)
-
     # Fill_holes:
     if verbose_timing: _ = time()
-    bpy.data.objects[ob_name].select_set(True) # Or: bpy.context.view_layer.objects.active = ob
+    bpy.data.objects[ob_name].select_set(True) 
     bpy.context.view_layer.objects.active = bpy.data.objects[ob_name]
     # Go to edit mode
     bpy.ops.object.editmode_toggle()
@@ -210,14 +240,15 @@ def make_pie_side(ob_name, R, nr_R, nr_Th, verbose_timing=False):
     bpy.ops.object.editmode_toggle()
     if verbose_timing: print("Timing, pie, filling holes etc", time()-_)
 
-
     return ob
 
 
 # ######################################################
-# Make roche lobe
+# Make Sphere for star and roche lobe
 # ######################################################
-def make_rochelobe_sphere(ob_name, R):
+def make_sphere(ob_name, R):
+    delete_existing_object(ob_name)
+
     # 1. Create a UV Sphere
     bpy.ops.mesh.primitive_uv_sphere_add(
         radius=R,
@@ -235,6 +266,317 @@ def make_rochelobe_sphere(ob_name, R):
 
 
 # ######################################################
+# Make Ring for roche lobe (replaces the transparent sphere)
+# ######################################################
+def make_ring(ob_name, R, tube_ratio=0.06):
+    '''Roche lobe stand-in shape: a solid ring (torus), flat in the object's
+    XY plane, major_radius=R (same base radius the sphere used to use, so the
+    existing geometry-nodes uniform Scale/Translation pipeline in
+    add_geo_nodes_profile needs no changes - it just resizes/repositions
+    whatever mesh is here) and a thin tube (minor_radius=R*tube_ratio) so it
+    reads as a ring rather than a fat donut. Blender's torus primitive is
+    already built flat in XY by default, so from a +/-Z (top-down) view it
+    shows as a clean circle - the point of this shape, per Ben: the old
+    transparent sphere always looked like a blob/disc from every angle, never
+    legible as "the Roche lobe" specifically.'''
+    delete_existing_object(ob_name)
+
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=R,
+        minor_radius=R * tube_ratio,
+        major_segments=48,
+        minor_segments=12,
+        location=(0, 0, 0)
+    )
+    ring = bpy.context.active_object
+    ring.name = ob_name
+
+    bpy.ops.object.shade_smooth()
+
+    return ring
+
+
+# ######################################################
+# Make a physically-shaped Roche lobe mesh (equipotential surface)
+# ######################################################
+def make_roche_potential_surface_mesh(ob_name, x_range, y_range, n_x=48, n_y=48):
+    '''Prototype: builds a flat rectangular grid mesh for the full Roche
+    potential "landscape" - a literal height-field surface plot of the
+    potential itself (Ben's reference: a 3D wireframe mountain-with-a-saddle
+    plot, as opposed to make_roche_lobe_curve's single equipotential
+    contour). Rest position is exactly (x, y, 0) in dimensionless
+    (separation-unit) coordinates, x in x_range and y in y_range - the SAME
+    domain DataPrepTulips3D.roche_lobe.roche_potential_surface_grid was
+    evaluated over, so the mesh and the baked height texture line up
+    directly. Unlike make_roche_lobe_curve's tube (which needs stored
+    PathTheta/PathSide/etc. attributes because its rest position gets a
+    small ribbon offset baked in), this is a plain open grid with no such
+    offset - add_geo_nodes_potential_surface can derive each vertex's grid
+    (u,v) directly from its rest X/Y position via simple linear remapping,
+    no stored attributes needed at all.
+
+    Not closed/wrapped in either direction (a simple bounded grid, unlike
+    the Roche lobe curve's closed loop) - built with n_x*n_y vertices,
+    (n_x-1)*(n_y-1) quad faces.'''
+    delete_existing_object(ob_name)
+
+    xs = [x_range[0] + (x_range[1]-x_range[0]) * i / (n_x - 1) for i in range(n_x)]
+    ys = [y_range[0] + (y_range[1]-y_range[0]) * j / (n_y - 1) for j in range(n_y)]
+
+    verts = []
+    for y in ys:
+        for x in xs:
+            verts.append((x, y, 0.0))
+
+    def vidx(i, j):
+        return j * n_x + i
+
+    faces = []
+    for j in range(n_y - 1):
+        for i in range(n_x - 1):
+            faces.append((vidx(i, j), vidx(i+1, j), vidx(i+1, j+1), vidx(i, j+1)))
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    bpy.ops.object.shade_smooth()
+
+    return ob
+
+
+def make_equipotential_ring_mesh(ob_name, n_theta=48):
+    '''Builds a plain closed loop of n_theta vertices (edges only, no
+    faces) for the L2/L3 "outer" equipotential rings (see
+    DataPrepTulips3D.roche_lobe.equipotential_boundary_xy). Rest position
+    doesn't matter (all vertices start at the origin) - unlike
+    make_roche_potential_surface_mesh (which derives each vertex's texture
+    coordinate from its own rest X/Y position) or make_roche_lobe_curve
+    (which needs a stored PathTheta attribute), this ring's actual (x,y)
+    shape is baked directly per point per frame (the merged L2/L3 shape
+    isn't a simple radius-from-a-fixed-center function of angle, so there's
+    no "theta" to encode in the rest position at all) - each vertex instead
+    just needs to know its own INDEX (0..n_theta-1) to look up its (x,y) in
+    the baked texture, which geometry nodes' built-in Index field already
+    provides for free.
+
+    A Wireframe modifier (add_wireframe_modifier) turns these bare edges
+    into actual renderable tube geometry, same as the potential surface.'''
+    delete_existing_object(ob_name)
+
+    verts = [(0., 0., 0.) for _ in range(n_theta)]
+    edges = [(i, (i+1) % n_theta) for i in range(n_theta)]
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    return ob
+
+
+def make_roche_lobe_curve(ob_name, n_theta=24, n_phi=24, x_sign=1.0, n_tube_sides=8):
+    '''Builds the Roche lobe as a thin closed TUBE tracing just the
+    equatorial (Z=0, i.e. orbital-plane) cross-section of the equipotential
+    surface - not the full 3D teardrop make_roche_lobe_mesh builds (Ben:
+    "only show the rochelobes as a curve in the xy plane and not as full
+    droplets"; then: "give the curve of the rochelobe a thickness. Make it
+    spherical when you cut orthogonal to the curve"), matching how the
+    reference visualizer (github.com/seanseungbeomlee/MESA-Visualizer) plots
+    a 2D contour, not a solid 3D shape, but rendered as a proper round tube
+    rather than a flat line so it has a genuine circular cross-section.
+
+    The orbital plane cross-section corresponds to phi=0 and phi=pi exactly
+    (dz = sin(theta)*sin(phi) = 0 at those two phi values) - i.e. two
+    specific COLUMNS of the SAME (theta x phi) texture already baked for
+    the full-3D mesh (phi_idx=0 and phi_idx=n_phi//2, requires n_phi even).
+    No DataPrepTulips3D changes needed - add_geo_nodes_profile's shape mode
+    just samples those two fixed columns instead of deriving phi from
+    position.
+
+    x_sign flips the companion-direction (+X) convention for this star:
+    roche_lobe_radius_grid always assumes "the companion sits at local
+    +X", but in the shared binary frame star 1 sits at -X and star 2 at +X
+    (see add_geo_nodes_profile's distance_sign) - so star 1's own lobe
+    (whose companion, star 2, really is on the +X side) needs no mirroring
+    (x_sign=1.0), while star 2's own lobe (whose companion, star 1, is on
+    the -X side) needs its local +X flipped to point at global -X
+    (x_sign=-1.0). Getting this backwards points the lobe's teardrop tip
+    away from the companion instead of toward it.
+
+    This is a genuine tube (not the flat 2-point ribbon an earlier version
+    used): n_tube_sides vertices form a small circle around each of n_path
+    ("ring") points along the centerline path. Since the centerline always
+    lies in the Z=0 plane (even though its shape deforms per frame as the
+    lobe grows/shrinks), the tube's local orientation frame at each ring
+    is: tangent (along the path, computed LIVE per frame in geometry nodes
+    from the two neighbouring rings' current deformed positions, since the
+    tangent direction itself changes as the shape deforms - a fixed
+    rest-configuration tangent would visibly skew once animated), an
+    in-plane normal (perpendicular to that tangent, still within the Z=0
+    plane), and global Z itself (always valid as the second cross-section
+    axis, since the tangent is always in-plane by construction). See
+    add_geo_nodes_profile's curve-mode deformation for that live tangent
+    computation (GeometryNodeSampleIndex to fetch neighbouring rings'
+    positions).
+
+    Stores five custom point attributes read by that deformation:
+    "RochelobeRestDir" (Vector, the unit XY-plane centerline direction for
+    this vertex's ring, Z=0, shared by all n_tube_sides vertices in that
+    ring - what the sampled per-frame radius scales), "PathTheta" (float,
+    0..pi) and "PathSide" (float, +1 for the phi=0 half of the loop, -1 for
+    phi=pi) - select which texture column/row to sample - "PathIndex"
+    (float, 0..n_path-1, which ring along the closed loop - used to look up
+    neighbouring rings' positions) and "TubeAngle" (float, 0..2pi, this
+    vertex's own angular position around its ring's circular
+    cross-section).'''
+    delete_existing_object(ob_name)
+
+    theta_vals = [math.pi * i / (n_theta - 1) for i in range(n_theta)]
+
+    # Closed loop: theta 0->pi on the phi=0 side (PathSide=+1), then
+    # theta pi->0 on the phi=pi side (PathSide=-1) - skipping the two poles
+    # on the return trip since they're already included going out (both
+    # sides meet at the same physical point there).
+    path = []  # each entry: (theta, side)
+    for i in range(n_theta):
+        path.append((theta_vals[i], 1.0))
+    for i in range(n_theta - 2, 0, -1):
+        path.append((theta_vals[i], -1.0))
+    n_path = len(path)  # 2*n_theta - 2
+
+    verts = []
+    rest_dirs = []
+    path_thetas = []
+    path_sides = []
+    path_indices = []
+    tube_angles = []
+    for path_i, (theta, side) in enumerate(path):
+        rest_dir = (x_sign * math.cos(theta), side * math.sin(theta), 0.0)
+        for tube_j in range(n_tube_sides):
+            angle = 2. * math.pi * tube_j / n_tube_sides
+            # Rest-state preview only (geometry nodes overrides this at
+            # runtime with a live-computed tangent frame) - just place the
+            # tube vertices directly on the centerline here, a degenerate
+            # flat starting state.
+            verts.append(rest_dir)
+            rest_dirs.append(rest_dir)
+            path_thetas.append(theta)
+            path_sides.append(side)
+            path_indices.append(float(path_i))
+            tube_angles.append(angle)
+
+    def vidx(path_i, tube_j):
+        return (path_i % n_path) * n_tube_sides + (tube_j % n_tube_sides)
+
+    faces = []
+    for path_i in range(n_path):
+        for tube_j in range(n_tube_sides):
+            a = vidx(path_i, tube_j)
+            b = vidx(path_i, tube_j + 1)
+            c = vidx(path_i + 1, tube_j + 1)
+            d = vidx(path_i + 1, tube_j)
+            faces.append((a, b, c, d))
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    attr_rest_dir = mesh.attributes.new(name="RochelobeRestDir", type='FLOAT_VECTOR', domain='POINT')
+    attr_theta = mesh.attributes.new(name="PathTheta", type='FLOAT', domain='POINT')
+    attr_side = mesh.attributes.new(name="PathSide", type='FLOAT', domain='POINT')
+    attr_path_index = mesh.attributes.new(name="PathIndex", type='FLOAT', domain='POINT')
+    attr_tube_angle = mesh.attributes.new(name="TubeAngle", type='FLOAT', domain='POINT')
+    for i in range(len(verts)):
+        attr_rest_dir.data[i].vector = rest_dirs[i]
+        attr_theta.data[i].value = path_thetas[i]
+        attr_side.data[i].value = path_sides[i]
+        attr_path_index.data[i].value = path_indices[i]
+        attr_tube_angle.data[i].value = tube_angles[i]
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    bpy.ops.object.shade_smooth()
+
+    return ob
+
+
+def make_roche_lobe_mesh(ob_name, n_theta=24, n_phi=24):
+    '''Builds the base mesh for a *physically-accurate* Roche lobe (replacing
+    the make_ring() stand-in): an explicit (theta x phi) vertex grid at rest
+    radius 1.0, where each vertex's rest position IS its own direction unit
+    vector - theta is the polar angle from the local +X axis (the direction
+    toward the companion star) in [0, pi], phi is the azimuthal angle about
+    that axis in [0, 2pi). This grid must exactly match the one
+    DataPrepTulips3D.roche_lobe.roche_lobe_radius_grid() used to compute the
+    baked per-frame radius texture (same n_theta/n_phi, same linspace
+    conventions, same +X-is-toward-companion convention) - the geometry
+    nodes deformation (add_geo_nodes_rochelobe) re-derives each vertex's own
+    (theta, phi) from this rest position via math nodes (arccos/atan2) and
+    samples the texture at that same location, then rescales the vertex
+    along this same rest direction by the sampled radius. Because rest
+    radius is exactly 1.0, "rest direction" and "rest position" are the same
+    vector - no separate normalize step is needed downstream.
+
+    Built directly via mesh.from_pydata (not bpy.ops.mesh.primitive_uv_sphere_add)
+    so the vertex ordering/topology is fully explicit and provably matches
+    the Python-side grid, rather than relying on Blender's own UV-sphere
+    vertex ordering convention. theta=0 and theta=pi are pole rings (every
+    phi maps to the same physical point, same degenerate-quad-at-the-poles
+    handling a standard UV sphere already relies on - Blender renders these
+    fine, they just collapse visually into triangles).'''
+    delete_existing_object(ob_name)
+
+    theta_vals = [math.pi * i / (n_theta - 1) for i in range(n_theta)]
+    phi_vals = [2. * math.pi * j / n_phi for j in range(n_phi)]
+
+    verts = []
+    for theta in theta_vals:
+        for phi in phi_vals:
+            x = math.cos(theta)
+            y = math.sin(theta) * math.cos(phi)
+            z = math.sin(theta) * math.sin(phi)
+            verts.append((x, y, z))
+
+    def vidx(i, j):
+        return i * n_phi + (j % n_phi)
+
+    faces = []
+    for i in range(n_theta - 1):
+        for j in range(n_phi):
+            faces.append((vidx(i, j), vidx(i, j+1), vidx(i+1, j+1), vidx(i+1, j)))
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    bpy.ops.object.shade_smooth()
+
+    return ob
+
+
+# ######################################################
 # Make star outside
 # ######################################################
 # Usage:
@@ -243,7 +585,10 @@ def make_rochelobe_sphere(ob_name, R):
 # make_outside_star_pie("MyCutSphere", 1.0, bpy.data.objects["MyPieObject"])
 # Usage Example:
 # make_outside_star_pie("MyCutSphere", 1.0, bpy.data.objects["MyPieObject"])
-def make_outside_star_pie(ob_name, R, pie_for_boolean, texture_path, material_name="outer_shell_mat"):
+def make_outside_star_pie(ob_name, R, pie_for_boolean, \
+                        texture_path, material_name="outer_shell_mat", nr_R=40):
+    delete_existing_object(ob_name)
+
     # 1. Create a UV Sphere
     bpy.ops.mesh.primitive_uv_sphere_add(
         radius=R,
@@ -264,9 +609,6 @@ def make_outside_star_pie(ob_name, R, pie_for_boolean, texture_path, material_na
         bool_mod.object = pie_for_boolean
     else:
         print("Warning: Boolean object 'YourBooleanObject' not found!")
-
-
-
 
     # 4. Add a Texture (using Node-based Material)
     # Create a new material
@@ -308,7 +650,17 @@ def make_outside_star_pie(ob_name, R, pie_for_boolean, texture_path, material_na
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
 
-    threshold_radius = R*0.985
+    # pie_for_boolean's own radial mesh only reaches out to R - R/nr_R (its
+    # outermost ring; make_star_pie_for_boolean builds it via np.arange(0, R,
+    # R/nr_R), which excludes the R endpoint) - not all the way to R itself. A
+    # fixed threshold_radius = R*0.985 only keeps any vertices when
+    # R - R/nr_R > R*0.985, i.e. nr_R > ~67; at the nr_R=40 this addon's own
+    # prepped data uses, the wedge's outermost ring (9.75 at R=10) already falls
+    # below 0.985*R (9.85), so *every* vertex from the boolean intersection gets
+    # deleted here, leaving an empty, invisible mesh. Scale the margin with the
+    # mesh's own radial step instead of a fixed fraction of R, so this works at
+    # any nr_R: keep the outermost ring, drop the one before it.
+    threshold_radius = R - 1.5 * (R / nr_R)
 
     # Access the mesh data
     mesh = sphere.data
@@ -339,15 +691,14 @@ def make_outside_star_pie(ob_name, R, pie_for_boolean, texture_path, material_na
     # Create vertex colors
     bpy.ops.object.mode_set(mode='OBJECT')
 
-    # # To add vertex colors we add a material to the mesh
-    # if verbose_timing: _ = time()
-    # if material_name:
-    #     if material_name in bpy.data.materials:
-    #          mesh.materials.append(bpy.data.materials[material_name])
-    #     else:
-    #          mesh.materials.append(create_material(material_name))#
-    # if verbose_timing: print("Timing, pie, material", time()-_)
-
+    # Applying the boolean modifier leaves a phantom, empty ("None") material
+    # slot at index 0 on the result even though neither input object (this
+    # sphere or pie_for_boolean) ever had any materials - and every face's
+    # material_index still defaults to 0. If left as-is, the caller's later
+    # sphere.data.materials.append(...) lands in slot 1, which no face
+    # references, so the intended material never actually renders on this
+    # object. Clear it so the appended material correctly becomes slot 0.
+    sphere.data.materials.clear()
 
     return sphere
 
@@ -361,23 +712,17 @@ def make_star_pie_for_boolean(ob_name, R, nr_R, nr_Th, phi_start, phi_end, verbo
     material_name="mat_"+ob_name
 
     R_mesh = R#10.
-    # nr_R = settings.mesh_r_nr_steps #50.
     R_step = 10./nr_R
     R = np.arange(0., R_mesh, R_step) # Excludes R_mesh
 
     Th_max = np.pi
-    # nr_Th = settings.mesh_th_nr_steps #10
     Th_step = Th_max/nr_Th
     Th = np.arange(0., Th_max+Th_step, Th_step) # Includes Th_max
-    # Th = np.array([0+i/100*np.pi for i in range(101)])
 
     nrPh = 50
     # pie_fraction = 8
     
     Ph = np.array([phi_start+i/nrPh*phi_end for i in range(nrPh+1)])
-    # Ph = np.array([0+i/nrPh*2*np.pi/pie_fraction for i in range(nrPh+1)])
-    #np.array([0, 2*np.pi/8])#+i/10*2*np.pi/4. for i in range(10)])
-    #R = np.array([i/10 for i in range(150)])
 
     # MAKE THE MESH AND VERTS
     if verbose_timing: _ = time()
@@ -452,19 +797,9 @@ def make_star_pie_for_boolean(ob_name, R, nr_R, nr_Th, phi_start, phi_end, verbo
      
     mesh = bpy.data.meshes.new(mesh_name)
     ob = bpy.data.objects.new(ob_name, mesh)
-
-    # # # To add vertex colors we add a material to the mesh
-    # if verbose_timing: _ = time()
-    # if material_name:
-    #     if material_name in bpy.data.materials:
-    #          mesh.materials.append(bpy.data.materials[material_name])
-    #     else:
-    #          mesh.materials.append(create_material(material_name))#
-    # if verbose_timing: print("Timing, pie, material", time()-_)
-
-    # # Add the verts to the mesh. [] and [] are
-    # # empty lists saying that we do not have 
-    # # edges and faces.
+    # Add the verts to the mesh. [] and [] are
+    # empty lists saying that we do not have 
+    # edges and faces.
     if verbose_timing: _ = time()
     mesh.from_pydata(verts, edges_radial+edges_th, [])
     if verbose_timing: print("Timing, pie, from_pydata", time()-_)
@@ -477,12 +812,6 @@ def make_star_pie_for_boolean(ob_name, R, nr_R, nr_Th, phi_start, phi_end, verbo
     # it in the 'Outliner'
     bpy.context.collection.objects.link(ob)
 
-    # # The link between the vertex and its index into the radial MESA data we save the 
-    # # vert_col_radial_index into an attribute
-    # attribute = mesh.attributes.new(name="vert_col_radial_index", type="INT", domain="POINT")
-    # attribute_values = [vert_col_radial_index[i] for i in range(len(mesh.vertices))]
-    # attribute.data.foreach_set("value", attribute_values)
-
     # Fill_holes:
     if verbose_timing: _ = time()
     bpy.data.objects[ob_name].select_set(True) # Or: bpy.context.view_layer.objects.active = ob
@@ -491,11 +820,8 @@ def make_star_pie_for_boolean(ob_name, R, nr_R, nr_Th, phi_start, phi_end, verbo
     bpy.ops.object.editmode_toggle()
     # Fill holes to generate faces
     bpy.ops.mesh.select_all(action='SELECT')
-    #bpy.ops.mesh.edge_face_add()
 
     bpy.ops.mesh.fill_holes()
-    #bpy.ops.object.mesh.fill_grid(span=1)
-    #bpy.ops.object.mesh.fill()
 
     remove_doubles = True # This will mess up my link to the colors for the vert col.
     if remove_doubles:

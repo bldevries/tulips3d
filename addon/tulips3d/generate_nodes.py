@@ -17,19 +17,90 @@ import os
 # ######################################################
 
 # ######################################################
+# Driver helper: lets one shared property (binaryScale, on the "Binary" empty)
+# live-rescale a node input across every object in a binary system at once.
+# ######################################################
+def add_binary_scale_driver(socket, texture_max_value, source_obj, sign=1.0):
+    '''Adds a driver to a node input socket's default_value, so that
+    value = texture_max_value * sign * source_obj.binaryScale, overriding
+    whatever static default_value was set beforehand.'''
+    dr = socket.driver_add("default_value").driver
+    var = dr.variables.new()
+    var.name = "scale"
+    var.targets[0].id_type = 'OBJECT'
+    var.targets[0].id = source_obj
+    var.targets[0].data_path = "binaryScale"
+    dr.expression = f"{texture_max_value} * {sign} * scale"
+
+# ######################################################
 # Geometry nodes to add to the profile pies and outer
 # pie shell
 # ######################################################
 def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_texture_path, \
                     scale_radius=1, nr_of_files=498, \
                     star_radius_attr_name = "StarRadiusAttribute",\
-                    Teff_attr_name = "TeffAttribute"\
+                    Teff_attr_name = "TeffAttribute",\
+                    distance_texture_path=None, distance_texture_max_value=None,\
+                    distance_sign=1.0,\
+                    binary_scale_source_obj=None,\
+                    base_mesh_radius=1.0,\
+                    shape_texture_path=None, shape_texture_max_value=None,\
+                    shape_n_theta=24, shape_n_phi=24, shape_n_tube_sides=8\
                     ):
     ''' Creates geometry nodes to scale the star and to save the Teff and the star radius
-    as attributes to use in the shader nodes'''
+    as attributes to use in the shader nodes.
 
-    img_R = load_texture(radius_texture_path)
+    If binary_scale_source_obj is given (the shared "Binary" empty), the radius and
+    (if present) distance Math nodes get a driver on top of their initial
+    texture_max_value-based default_value, reading binary_scale_source_obj.binaryScale.
+    This lets one shared property (editable from the sidebar on any object in the
+    binary) live-rescale the whole system together, keeping stellar size and
+    orbital separation in the same relative proportion. scale_radius is still used
+    as the initial value (and is what single-star pies - which have no
+    binary_scale_source_obj - keep using as a plain static factor).
+
+    If distance_texture_path is given (a 1D EXR of the object's time-dependent
+    distance to the binary center of mass, e.g. the "r1"/"r2" texture from
+    DataPrepTulips3D), it is sampled with the same frame-driven UV used for the
+    radius/Teff textures and fed into the same Transform node's Translation socket
+    (along X), animating the object's offset from the origin alongside its radius.
+    distance_sign flips which side of the center of mass the object sits on
+    (e.g. -1.0 for star 1, +1.0 for star 2).
+
+    base_mesh_radius must be the radius (in Blender units) the object's base mesh
+    was actually built at (e.g. BLENDER_STAR_SCALE). This matters because the
+    Transform node's Scale socket *multiplies* that pre-existing mesh size (so the
+    radius conversion rate - Blender units per Rsun - implicitly includes it
+    already), while Translation is an absolute offset with no such built-in
+    factor. Without correcting for that here, a star's rendered radius and its
+    rendered distance from the center of mass end up on two different Rsun-per-
+    Blender-unit scales (one off by exactly base_mesh_radius from the other),
+    which is what caused the two stars to visibly overlap/swallow the origin -
+    not a data problem, both r1/r2 and Rmax_Rsun are correctly in solar radii.
+
+    If shape_texture_path is given (a baked image SEQUENCE - one EXR per
+    frame, each a (theta x phi) grid of radii - from
+    DataPrepTulips3D.roche_lobe/save_to_texture's rochelobe_1/rochelobe_2
+    baking, used for a physically-shaped Roche lobe CURVE built via
+    tulips3dGeometrySimple.make_roche_lobe_curve), this REPLACES the uniform
+    Scale-based sizing entirely (radius_texture_path/texture_max_value are
+    ignored): each vertex reads its (theta, side) and rest centerline
+    direction from stored named attributes ("PathTheta"/"PathSide"/
+    "RochelobeRestDir"/"RochelobeZSign" - see make_roche_lobe_curve), samples
+    the current frame's image at that angular slot, and is displaced along
+    its own rest centerline direction by that radius (plus a small, roughly
+    constant-width ribbon offset in Z) via GeometryNodeSetPosition, rather
+    than the whole mesh being scaled uniformly. scale_transform_node's Scale
+    socket is left at its default (1,1,1) in this mode; Translation (the CM
+    offset) still works exactly as always. Because Set Position is an
+    absolute operation (like Translation, unlike Scale), it does not get
+    base_mesh_radius "for free" either - it is folded in explicitly here, the
+    same reasoning as the distance/Translation case above. shape_ribbon_height
+    is the ribbon's Z half-height as a fraction of base_mesh_radius.'''
+
+    img_R = load_texture(radius_texture_path) if radius_texture_path else None
     img_Teff = load_texture(teff_texture_path)
+    img_dist = load_texture(distance_texture_path) if distance_texture_path else None
 
     # === CREATE NODE GROUP & MODIFIER ===
     node_group_name = "NodeGroup"
@@ -77,6 +148,22 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     output_node.location = (1200, 0)
 
     # SCALE GEOMETRY
+    # Pixel-centered frame->U mapping (index = frame_current - 1, U =
+    # (index+0.5)/nr_of_files) - matches add_geo_nodes_l1_marker's more
+    # precise convention, NOT the original 'frame'/(nr_of_files+1) formula
+    # here (which lands *between* pixel centers in general). That original
+    # formula was a real, measured bug: for a fast-changing quantity (r1
+    # during active mass transfer, verified changing by >1 Rsun per frame
+    # around one specific frame) the resulting blend error was large enough
+    # to visibly break the Roche-lobe tips' L1 alignment (Ben: "the two
+    # parts of the L1 equipotential do not always connect") - r2 in the
+    # same frame changes slowly, so distance_sign=+1 side error was
+    # negligible while the -1 side's wasn't, exactly the asymmetric gap
+    # observed. Fixed here (not just for Roche lobes) since it's the same
+    # frame_input_vector_node/scale_frame_vector_node feeding every texture
+    # sample in this function (radius, Teff, distance, shape) - all of them
+    # had the same imprecision, just usually too small to notice on
+    # smoothly-varying data.
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1200, 0)
     dr = frame_input_vector_node.driver_add("vector", 0).driver #bpy.data.node_groups['NodeGroup.038'].nodes['Vector']
@@ -85,39 +172,76 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     var.targets[0].id_type = 'SCENE'
     var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
     var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame'
-    # This needs a driver input to set it to #frame
-    # frame_input_vector_node.vector[0] = '#frame'
+    dr.expression = 'frame - 1 + 0.5'
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation="SCALE"
     scale_frame_vector_node.location = (-1000, 0)
     #print([i.type for i in list(scale_frame_vector_node.inputs)])
-    scale_frame_vector_node.inputs[3].default_value = 1./(nr_of_files+1) # Frame number starts at 1 #0.002
+    scale_frame_vector_node.inputs[3].default_value = 1./nr_of_files
     # scale_frame_vector_node.location = (-800, -200)
 
-    # Radius texture and image node
-    radius_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
-    radius_texture_node.location = (-700,-400)
-    image_node = node_group.nodes.new("GeometryNodeInputImage")
-    image_node.location = (-1000,-400)
-    image_node.image = img_R
+    if not shape_texture_path:
+        # Radius texture and image node
+        radius_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+        radius_texture_node.location = (-700,-400)
+        image_node = node_group.nodes.new("GeometryNodeInputImage")
+        image_node.location = (-1000,-400)
+        image_node.image = img_R
 
-    sep_radius_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
-    sep_radius_text_node.location = (-400, -400)
+        sep_radius_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
+        sep_radius_text_node.location = (-400, -400)
 
-    # HERE SCALE WITH THE MAX VALUE!
-    scale_radius_math_node = node_group.nodes.new("ShaderNodeMath")
-    scale_radius_math_node.location = (-200, -400)
-    scale_radius_math_node.operation="MULTIPLY"
-    scale_radius_math_node.inputs[1].default_value = texture_max_value*scale_radius
+        # HERE SCALE WITH THE MAX VALUE!
+        scale_radius_math_node = node_group.nodes.new("ShaderNodeMath")
+        scale_radius_math_node.location = (-200, -400)
+        scale_radius_math_node.operation="MULTIPLY"
+        scale_radius_math_node.inputs[1].default_value = texture_max_value*scale_radius
 
+        if binary_scale_source_obj is not None:
+            add_binary_scale_driver(scale_radius_math_node.inputs[1], texture_max_value, binary_scale_source_obj)
 
-    combine_radius_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
-    combine_radius_text_node.location = (0,-400)
+        combine_radius_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
+        combine_radius_text_node.location = (0,-400)
 
     scale_transform_node = node_group.nodes.new("GeometryNodeTransform")
     scale_transform_node.location = (200,0)
+
+    # Distance-from-center-of-mass texture (optional; used for binary orbital
+    # positioning). Same frame-driven UV as the radius/Teff textures, sampled from
+    # a separate 1D texture ("r1"/"r2" from DataPrepTulips3D), then fed into the
+    # same Transform node's Translation socket (along X).
+    if img_dist is not None:
+        dist_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+        dist_texture_node.location = (-700, -700)
+        image_node_dist = node_group.nodes.new("GeometryNodeInputImage")
+        image_node_dist.location = (-1000, -700)
+        image_node_dist.image = img_dist
+
+        sep_dist_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
+        sep_dist_text_node.location = (-400, -700)
+
+        # HERE SCALE WITH THE MAX VALUE (and flip sign depending on which side
+        # of the center of mass this object sits on)! Re-use the same scale_radius
+        # factor as the star's own radius: r1/r2 and Rmax_Rsun are both in the same
+        # physical (Rsun) units, so applying the same conversion factor to both
+        # keeps stellar size and orbital separation in consistent proportion.
+        # Also apply base_mesh_radius: the radius path gets this factor "for free"
+        # because Scale multiplies the pre-existing mesh size, but Translation is
+        # an absolute offset with no such built-in factor - without it here, the
+        # two ended up on different Rsun-per-Blender-unit scales (see docstring).
+        scale_dist_math_node = node_group.nodes.new("ShaderNodeMath")
+        scale_dist_math_node.location = (-200, -700)
+        scale_dist_math_node.operation = "MULTIPLY"
+        scale_dist_math_node.inputs[1].default_value = \
+            distance_texture_max_value * scale_radius * distance_sign * base_mesh_radius
+
+        if binary_scale_source_obj is not None:
+            add_binary_scale_driver(scale_dist_math_node.inputs[1], distance_texture_max_value * base_mesh_radius, \
+                                     binary_scale_source_obj, sign=distance_sign)
+
+        combine_dist_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
+        combine_dist_text_node.location = (0, -700)
 
     # Teff texture and image node
     Teff_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
@@ -126,18 +250,387 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     image_node_Teff.location = (100,250)
     image_node_Teff.image = img_Teff
 
+    # Per-vertex Roche-lobe-CURVE texture (see docstring). The mesh
+    # (tulips3dGeometrySimple.make_roche_lobe_curve) is a thin ribbon tracing
+    # just the phi=0/phi=pi cross-section, so each vertex already carries
+    # its own (theta, side) and centerline direction as STORED attributes
+    # (no need to re-derive them from position via arccos/atan2 the way the
+    # old full-3D-droplet version did - the ribbon's raw rest position
+    # includes a small Z offset that would corrupt that derivation anyway).
+    # Samples the current frame's baked radius grid at that angular slot and
+    # displaces the vertex's centerline along its own rest direction by that
+    # radius, then re-adds the small fixed ribbon Z-offset on top.
+    if shape_texture_path:
+        img_shape = load_texture(shape_texture_path)
+        img_shape.source = 'SEQUENCE'
+        img_shape.colorspace_settings.name = 'Non-Color'
+
+        shape_theta_attr = node_group.nodes.new('GeometryNodeInputNamedAttribute')
+        shape_theta_attr.data_type = 'FLOAT'
+        shape_theta_attr.inputs[0].default_value = "PathTheta"
+        shape_theta_attr.location = (-1200, -900)
+
+        shape_side_attr = node_group.nodes.new('GeometryNodeInputNamedAttribute')
+        shape_side_attr.data_type = 'FLOAT'
+        shape_side_attr.inputs[0].default_value = "PathSide"
+        shape_side_attr.location = (-1200, -1050)
+
+        shape_restdir_attr = node_group.nodes.new('GeometryNodeInputNamedAttribute')
+        shape_restdir_attr.data_type = 'FLOAT_VECTOR'
+        shape_restdir_attr.inputs[0].default_value = "RochelobeRestDir"
+        shape_restdir_attr.location = (-1200, -1200)
+
+        shape_pathindex_attr = node_group.nodes.new('GeometryNodeInputNamedAttribute')
+        shape_pathindex_attr.data_type = 'FLOAT'
+        shape_pathindex_attr.inputs[0].default_value = "PathIndex"
+        shape_pathindex_attr.location = (-1200, -1350)
+
+        shape_tubeangle_attr = node_group.nodes.new('GeometryNodeInputNamedAttribute')
+        shape_tubeangle_attr.data_type = 'FLOAT'
+        shape_tubeangle_attr.inputs[0].default_value = "TubeAngle"
+        shape_tubeangle_attr.location = (-1200, -1500)
+
+        # theta_fraction = PathTheta/pi.
+        shape_theta_frac = node_group.nodes.new('ShaderNodeMath')
+        shape_theta_frac.operation = 'DIVIDE'
+        shape_theta_frac.inputs[1].default_value = math.pi
+        shape_theta_frac.location = (-600, -1000)
+
+        # Row (image row axis runs opposite to the theta index used to build
+        # it - row 0 of the loaded image reads back as theta=pi, not theta=0,
+        # verified against known values from the pickle before wiring this up
+        # "blind") then converted to a pixel-CENTER V coordinate, not a
+        # pixel-edge one: vertices sit exactly at grid-aligned theta values,
+        # so a naive V=1-theta_fraction lands exactly on a pixel boundary,
+        # and Linear interpolation then blends 50/50 with the neighbouring
+        # row - confirmed empirically as a content-dependent ~5% bias before
+        # this fix (not a constant ratio like the earlier luminance bug, so
+        # harder to spot; caught it by cross-checking sampled vertex
+        # distances against known pickle values before trusting this "blind").
+        shape_theta_flip = node_group.nodes.new('ShaderNodeMath')
+        shape_theta_flip.operation = 'SUBTRACT'
+        shape_theta_flip.inputs[0].default_value = 1.0
+        shape_theta_flip.location = (-400, -1000)
+
+        shape_row = node_group.nodes.new('ShaderNodeMath')
+        shape_row.operation = 'MULTIPLY'
+        shape_row.inputs[1].default_value = float(shape_n_theta - 1)
+        shape_row.location = (-350, -1000)
+
+        shape_row_center = node_group.nodes.new('ShaderNodeMath')
+        shape_row_center.operation = 'ADD'
+        shape_row_center.inputs[1].default_value = 0.5
+        shape_row_center.location = (-300, -1000)
+
+        shape_theta_v = node_group.nodes.new('ShaderNodeMath')
+        shape_theta_v.operation = 'DIVIDE'
+        shape_theta_v.inputs[1].default_value = float(shape_n_theta)
+        shape_theta_v.location = (-250, -1000)
+
+        # Column: PathSide=+1 (phi=0 half of the loop) -> column 0;
+        # PathSide=-1 (phi=pi half) -> column n_phi/2 (phi=pi exactly, since
+        # the baked phi grid is linspace(0, 2pi, n_phi, endpoint=False)).
+        # phi_idx = (1-PathSide)/2 * (n_phi/2), then the same pixel-center
+        # treatment as the row/V case above.
+        shape_side_flip = node_group.nodes.new('ShaderNodeMath')
+        shape_side_flip.operation = 'SUBTRACT'
+        shape_side_flip.inputs[0].default_value = 1.0
+        shape_side_flip.location = (-1000, -1050)
+
+        shape_col = node_group.nodes.new('ShaderNodeMath')
+        shape_col.operation = 'MULTIPLY'
+        shape_col.inputs[1].default_value = float(shape_n_phi) / 4.  # (1/2) * (n_phi/2)
+        shape_col.location = (-800, -1050)
+
+        shape_col_center = node_group.nodes.new('ShaderNodeMath')
+        shape_col_center.operation = 'ADD'
+        shape_col_center.inputs[1].default_value = 0.5
+        shape_col_center.location = (-700, -1050)
+
+        shape_phi_u = node_group.nodes.new('ShaderNodeMath')
+        shape_phi_u.operation = 'DIVIDE'
+        shape_phi_u.inputs[1].default_value = float(shape_n_phi)
+        shape_phi_u.location = (-600, -1050)
+
+        shape_uv = node_group.nodes.new('ShaderNodeCombineXYZ')
+        shape_uv.location = (0, -1100)
+
+        shape_image_input = node_group.nodes.new('GeometryNodeInputImage')
+        shape_image_input.image = img_shape
+        shape_image_input.location = (-200, -900)
+
+        shape_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+        shape_tex_node.location = (200, -1000)
+        # EXTEND (clamp, not repeat/wrap) avoids blending across the image
+        # boundary at the poles, where U or V land exactly on 0 or 1.
+        shape_tex_node.extension = 'EXTEND'
+        shape_tex_node.interpolation = 'Linear'
+        # Frame is a direct 0-based index into the baked sequence (verified
+        # empirically against known per-frame values) - Blender's own
+        # scene frame_current is 1-based, hence -1.
+        _add_frame_driver(shape_tex_node.inputs['Frame'], expression='frame - 1')
+
+        # IMPORTANT: connecting the Color output straight into a Float input
+        # (as happens implicitly if you skip this) applies a Rec.709
+        # luminance conversion (0.2126*R + 0.7152*G + 0.0722*B), not a plain
+        # "take the R channel" - since this data lives only in R (G=B=0),
+        # that would silently multiply every sampled value by 0.2126.
+        # Confirmed by testing against known baked values before trusting
+        # this in production - must explicitly separate the channel first.
+        shape_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
+        shape_sep_color.location = (400, -1000)
+
+        shape_scale_math = node_group.nodes.new('ShaderNodeMath')
+        shape_scale_math.operation = 'MULTIPLY'
+        shape_scale_math.location = (600, -1000)
+        # Set Position is an absolute operation (like Translation, unlike
+        # Scale) - it doesn't get base_mesh_radius "for free", fold it in
+        # explicitly (see docstring).
+        shape_scale_math.inputs[1].default_value = shape_texture_max_value * scale_radius * base_mesh_radius
+
+        if binary_scale_source_obj is not None:
+            add_binary_scale_driver(shape_scale_math.inputs[1], shape_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+
+        shape_radial_scale = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_radial_scale.operation = 'SCALE'
+        shape_radial_scale.location = (800, -1000)
+        # This is the deformed CENTERLINE position for this vertex's own
+        # ring (RochelobeRestDir * sampled_radius). It doubles as the field
+        # sampled below (via GeometryNodeSampleIndex) to find where
+        # NEIGHBOURING rings currently sit, since every vertex in a ring
+        # computes the identical value from the same PathTheta/PathSide/
+        # RochelobeRestDir - a plain per-point field, cheap to recompute
+        # redundantly per vertex.
+
+        # --- Live tangent frame, so the tube's circular cross-section stays
+        # correctly oriented even as the lobe's shape deforms per frame (a
+        # tangent computed once from the REST configuration would visibly
+        # skew once animated - the whole reason this needs computing here,
+        # not baked into the mesh at build time). The centerline always
+        # lies in the Z=0 plane by construction (RochelobeRestDir has no Z
+        # component and nothing ever adds one), so global Z is always a
+        # valid second cross-section axis regardless of how the path
+        # deforms - only the in-plane component needs live computation.
+        n_path = 2 * shape_n_theta - 2
+
+        # next_idx = (PathIndex + 1) mod n_path; prev_idx = (PathIndex - 1 +
+        # n_path) mod n_path - then *n_tube_sides to get the actual mesh
+        # point index of that ring's first vertex (every vertex in a ring
+        # shares the same centerline value, so any one of them will do).
+        shape_next_add = node_group.nodes.new('ShaderNodeMath')
+        shape_next_add.operation = 'ADD'
+        shape_next_add.inputs[1].default_value = 1.0
+        shape_next_add.location = (-1000, -1350)
+
+        shape_next_mod = node_group.nodes.new('ShaderNodeMath')
+        shape_next_mod.operation = 'MODULO'
+        shape_next_mod.inputs[1].default_value = float(n_path)
+        shape_next_mod.location = (-900, -1350)
+
+        shape_next_idx = node_group.nodes.new('ShaderNodeMath')
+        shape_next_idx.operation = 'MULTIPLY'
+        shape_next_idx.inputs[1].default_value = float(shape_n_tube_sides)
+        shape_next_idx.location = (-800, -1350)
+
+        shape_prev_sub = node_group.nodes.new('ShaderNodeMath')
+        shape_prev_sub.operation = 'ADD'
+        shape_prev_sub.inputs[1].default_value = float(n_path - 1)
+        shape_prev_sub.location = (-1000, -1500)
+
+        shape_prev_mod = node_group.nodes.new('ShaderNodeMath')
+        shape_prev_mod.operation = 'MODULO'
+        shape_prev_mod.inputs[1].default_value = float(n_path)
+        shape_prev_mod.location = (-900, -1500)
+
+        shape_prev_idx = node_group.nodes.new('ShaderNodeMath')
+        shape_prev_idx.operation = 'MULTIPLY'
+        shape_prev_idx.inputs[1].default_value = float(shape_n_tube_sides)
+        shape_prev_idx.location = (-800, -1500)
+
+        shape_sample_next = node_group.nodes.new('GeometryNodeSampleIndex')
+        shape_sample_next.data_type = 'FLOAT_VECTOR'
+        shape_sample_next.domain = 'POINT'
+        shape_sample_next.location = (-600, -1350)
+
+        shape_sample_prev = node_group.nodes.new('GeometryNodeSampleIndex')
+        shape_sample_prev.data_type = 'FLOAT_VECTOR'
+        shape_sample_prev.domain = 'POINT'
+        shape_sample_prev.location = (-600, -1500)
+
+        shape_tangent_raw = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_tangent_raw.operation = 'SUBTRACT'
+        shape_tangent_raw.location = (-400, -1400)
+
+        shape_tangent = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_tangent.operation = 'NORMALIZE'
+        shape_tangent.location = (-250, -1400)
+
+        shape_z_axis = node_group.nodes.new('ShaderNodeCombineXYZ')
+        shape_z_axis.inputs[2].default_value = 1.0
+        shape_z_axis.location = (-400, -1600)
+
+        shape_cross = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_cross.operation = 'CROSS_PRODUCT'
+        shape_cross.location = (-100, -1400)
+
+        shape_in_plane_normal = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_in_plane_normal.operation = 'NORMALIZE'
+        shape_in_plane_normal.location = (50, -1400)
+
+        # --- Circular offset around the tube, using (in_plane_normal, Z) as
+        # the two cross-section axes.
+        shape_cos_angle = node_group.nodes.new('ShaderNodeMath')
+        shape_cos_angle.operation = 'COSINE'
+        shape_cos_angle.location = (-1000, -1650)
+
+        shape_sin_angle = node_group.nodes.new('ShaderNodeMath')
+        shape_sin_angle.operation = 'SINE'
+        shape_sin_angle.location = (-1000, -1800)
+
+        # Tube (circular cross-section) radius - a per-object, sidebar-
+        # adjustable property (Object.rochelobeThickness, see __init__.py),
+        # combined with the same binaryScale driver everything else uses so
+        # it stays proportionally sized as the whole system is rescaled.
+        shape_tube_radius = node_group.nodes.new('ShaderNodeMath')
+        shape_tube_radius.operation = 'MULTIPLY'
+        shape_tube_radius.location = (-1200, -1750)
+        shape_tube_radius.inputs[0].default_value = base_mesh_radius
+        shape_tube_radius.inputs[1].default_value = getattr(obj, 'rochelobeThickness', 0.03)
+        dr = shape_tube_radius.inputs[1].driver_add("default_value").driver
+        var_thick = dr.variables.new()
+        var_thick.name = "thickness"
+        var_thick.targets[0].id_type = 'OBJECT'
+        var_thick.targets[0].id = obj
+        var_thick.targets[0].data_path = "rochelobeThickness"
+        if binary_scale_source_obj is not None:
+            var_scale = dr.variables.new()
+            var_scale.name = "scale"
+            var_scale.targets[0].id_type = 'OBJECT'
+            var_scale.targets[0].id = binary_scale_source_obj
+            var_scale.targets[0].data_path = "binaryScale"
+            dr.expression = "thickness * scale"
+        else:
+            dr.expression = "thickness"
+
+        shape_normal_amount = node_group.nodes.new('ShaderNodeMath')
+        shape_normal_amount.operation = 'MULTIPLY'
+        shape_normal_amount.location = (200, -1600)
+
+        shape_z_amount = node_group.nodes.new('ShaderNodeMath')
+        shape_z_amount.operation = 'MULTIPLY'
+        shape_z_amount.location = (200, -1750)
+
+        shape_normal_offset = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_normal_offset.operation = 'SCALE'
+        shape_normal_offset.location = (400, -1500)
+
+        shape_z_offset = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_z_offset.operation = 'SCALE'
+        shape_z_offset.location = (400, -1650)
+
+        shape_offset = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_offset.operation = 'ADD'
+        shape_offset.location = (700, -1550)
+
+        shape_final_pos = node_group.nodes.new('ShaderNodeVectorMath')
+        shape_final_pos.operation = 'ADD'
+        shape_final_pos.location = (1000, -1000)
+
+        shape_set_position = node_group.nodes.new('GeometryNodeSetPosition')
+        shape_set_position.location = (1200, -600)
+
     links = node_group.links
     link_frameVector_scale = links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
-    link_scale_RscaleText = links.new(scale_frame_vector_node.outputs[0], radius_texture_node.inputs[1])
     link_scale_TeffText = links.new(scale_frame_vector_node.outputs[0], Teff_texture_node.inputs[1])
-    link_image_RscaleText = links.new(image_node.outputs[0], radius_texture_node.inputs[0])
     link_image_TeffText = links.new(image_node_Teff.outputs[0], Teff_texture_node.inputs[0])
-    link_RscaleText_sepXYZ = links.new(radius_texture_node.outputs[0], sep_radius_text_node.inputs[0])
-    link_sepXYZ_scaleR = links.new(sep_radius_text_node.outputs[0], scale_radius_math_node.inputs[0])
-    link_scaleR_combX = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[0])
-    link_scaleR_combY = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[1])
-    link_scaleR_combZ = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[2])
-    link_combXYZ_scaleTrans = links.new(combine_radius_text_node.outputs[0], scale_transform_node.inputs[4])
+
+    if not shape_texture_path:
+        link_scale_RscaleText = links.new(scale_frame_vector_node.outputs[0], radius_texture_node.inputs[1])
+        link_image_RscaleText = links.new(image_node.outputs[0], radius_texture_node.inputs[0])
+        link_RscaleText_sepXYZ = links.new(radius_texture_node.outputs[0], sep_radius_text_node.inputs[0])
+        link_sepXYZ_scaleR = links.new(sep_radius_text_node.outputs[0], scale_radius_math_node.inputs[0])
+        link_scaleR_combX = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[0])
+        link_scaleR_combY = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[1])
+        link_scaleR_combZ = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[2])
+        # Name-based lookup (not a hardcoded index): Blender changed this node's socket
+        # layout between versions (4.5 has no separate "Mode" socket, 5.2 does), which
+        # shifts what a hardcoded index lands on. See tulips3d-geonodes-scale-socket memory.
+        link_combXYZ_scaleTrans = links.new(combine_radius_text_node.outputs[0], scale_transform_node.inputs["Scale"])
+    else:
+        links.new(shape_theta_attr.outputs[0], shape_theta_frac.inputs[0])
+        links.new(shape_theta_frac.outputs[0], shape_theta_flip.inputs[1])
+        links.new(shape_theta_flip.outputs[0], shape_row.inputs[0])
+        links.new(shape_row.outputs[0], shape_row_center.inputs[0])
+        links.new(shape_row_center.outputs[0], shape_theta_v.inputs[0])
+
+        links.new(shape_side_attr.outputs[0], shape_side_flip.inputs[1])
+        links.new(shape_side_flip.outputs[0], shape_col.inputs[0])
+        links.new(shape_col.outputs[0], shape_col_center.inputs[0])
+        links.new(shape_col_center.outputs[0], shape_phi_u.inputs[0])
+
+        links.new(shape_phi_u.outputs[0], shape_uv.inputs[0])       # U = column, pixel-centered
+        links.new(shape_theta_v.outputs[0], shape_uv.inputs[1])     # V = flipped/rescaled row, pixel-centered
+        links.new(shape_image_input.outputs[0], shape_tex_node.inputs['Image'])
+        links.new(shape_uv.outputs[0], shape_tex_node.inputs['Vector'])
+        links.new(shape_tex_node.outputs['Color'], shape_sep_color.inputs[0])
+        links.new(shape_sep_color.outputs['Red'], shape_scale_math.inputs[0])
+        links.new(shape_restdir_attr.outputs[0], shape_radial_scale.inputs[0])
+        links.new(shape_scale_math.outputs[0], shape_radial_scale.inputs[3])
+
+        # Next/prev ring vertex-index lookups (see node creation comments).
+        links.new(shape_pathindex_attr.outputs[0], shape_next_add.inputs[0])
+        links.new(shape_next_add.outputs[0], shape_next_mod.inputs[0])
+        links.new(shape_next_mod.outputs[0], shape_next_idx.inputs[0])
+
+        links.new(shape_pathindex_attr.outputs[0], shape_prev_sub.inputs[0])
+        links.new(shape_prev_sub.outputs[0], shape_prev_mod.inputs[0])
+        links.new(shape_prev_mod.outputs[0], shape_prev_idx.inputs[0])
+
+        links.new(input_node.outputs[0], shape_sample_next.inputs['Geometry'])
+        links.new(shape_radial_scale.outputs[0], shape_sample_next.inputs['Value'])
+        links.new(shape_next_idx.outputs[0], shape_sample_next.inputs['Index'])
+
+        links.new(input_node.outputs[0], shape_sample_prev.inputs['Geometry'])
+        links.new(shape_radial_scale.outputs[0], shape_sample_prev.inputs['Value'])
+        links.new(shape_prev_idx.outputs[0], shape_sample_prev.inputs['Index'])
+
+        links.new(shape_sample_next.outputs[0], shape_tangent_raw.inputs[0])
+        links.new(shape_sample_prev.outputs[0], shape_tangent_raw.inputs[1])
+        links.new(shape_tangent_raw.outputs[0], shape_tangent.inputs[0])
+
+        links.new(shape_tangent.outputs[0], shape_cross.inputs[0])
+        links.new(shape_z_axis.outputs[0], shape_cross.inputs[1])
+        links.new(shape_cross.outputs[0], shape_in_plane_normal.inputs[0])
+
+        links.new(shape_tubeangle_attr.outputs[0], shape_cos_angle.inputs[0])
+        links.new(shape_tubeangle_attr.outputs[0], shape_sin_angle.inputs[0])
+
+        links.new(shape_cos_angle.outputs[0], shape_normal_amount.inputs[0])
+        links.new(shape_tube_radius.outputs[0], shape_normal_amount.inputs[1])
+        links.new(shape_sin_angle.outputs[0], shape_z_amount.inputs[0])
+        links.new(shape_tube_radius.outputs[0], shape_z_amount.inputs[1])
+
+        links.new(shape_in_plane_normal.outputs[0], shape_normal_offset.inputs[0])
+        links.new(shape_normal_amount.outputs[0], shape_normal_offset.inputs[3])
+        links.new(shape_z_axis.outputs[0], shape_z_offset.inputs[0])
+        links.new(shape_z_amount.outputs[0], shape_z_offset.inputs[3])
+
+        links.new(shape_normal_offset.outputs[0], shape_offset.inputs[0])
+        links.new(shape_z_offset.outputs[0], shape_offset.inputs[1])
+
+        links.new(shape_radial_scale.outputs[0], shape_final_pos.inputs[0])
+        links.new(shape_offset.outputs[0], shape_final_pos.inputs[1])
+
+        links.new(input_node.outputs[0], shape_set_position.inputs[0])
+        links.new(shape_final_pos.outputs[0], shape_set_position.inputs['Position'])
+
+    if img_dist is not None:
+        link_scale_distText = links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
+        link_image_distText = links.new(image_node_dist.outputs[0], dist_texture_node.inputs[0])
+        link_distText_sepXYZ = links.new(dist_texture_node.outputs[0], sep_dist_text_node.inputs[0])
+        link_sepXYZ_scaleDist = links.new(sep_dist_text_node.outputs[0], scale_dist_math_node.inputs[0])
+        link_scaleDist_combX = links.new(scale_dist_math_node.outputs[0], combine_dist_text_node.inputs[0])
+        link_combDist_transTranslation = links.new(combine_dist_text_node.outputs[0], scale_transform_node.inputs["Translation"])
 
 
     # SAVING THE STAR RADIUS AS ATTRIBUTE
@@ -169,7 +662,10 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     store_Teff_node.inputs[2].default_value = Teff_attr_name
 
     # LINK THE NODES
-    link_in_transform = links.new(input_node.outputs[0], scale_transform_node.inputs[0])
+    if shape_texture_path:
+        link_in_transform = links.new(shape_set_position.outputs[0], scale_transform_node.inputs[0])
+    else:
+        link_in_transform = links.new(input_node.outputs[0], scale_transform_node.inputs[0])
     
     link_in_store = links.new(scale_transform_node.outputs[0], store_node.inputs[0])
 
@@ -187,7 +683,905 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     
     link_stat_store = links.new(stat_node.outputs[4], store_node.inputs[3])
     link_Teff_storeTeff = links.new(Teff_texture_node.outputs[0], store_Teff_node.inputs[3])
-    
+
+# ######################################################
+# Position the L1 (inner Lagrangian) point marker
+# ######################################################
+def add_geo_nodes_l1_marker(obj, distance_texture_path, distance_texture_max_value, \
+                    nr_of_files=498, marker_scale=0.15, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+    '''Positions a small marker object at the Lagrangian L1 point (between
+    the two stars, where the two Roche lobes physically meet), using the
+    same frame-driven single-scalar-texture pattern as add_geo_nodes_profile's
+    distance/Translation handling (the "L1_dist_from_CM" texture from
+    DataPrepTulips3D) - but simpler, since there's no radius/Teff to sample
+    and no separate distance_sign: L1_dist_from_CM is already signed
+    correctly (positive toward star 2, negative toward star 1), unlike
+    r1/r2 which are unsigned distances combined with a per-star
+    distance_sign. Like the distance/Translation case in
+    add_geo_nodes_profile, this is an absolute-position operation, so
+    base_mesh_radius must be folded in explicitly (no "for free" factor from
+    an existing base mesh size). marker_scale sets a small, fixed visual
+    size for the marker mesh (obj should be a small unit sphere, e.g.
+    tulips3dGeometrySimple.make_sphere(name, 1.0)) - also tied to
+    binaryScale via binary_scale_source_obj if given, so it stays
+    proportionally sized as the whole system is scaled.'''
+    img_dist = load_texture(distance_texture_path)
+
+    node_group_name = "NodeGroup"
+    node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
+
+    mod_name = "mod_L1Marker"
+    geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
+    geom_mod.node_group = node_group
+
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    input_node = node_group.nodes.new('NodeGroupInput')
+    input_node.location = (-200, 0)
+    output_node = node_group.nodes.new('NodeGroupOutput')
+    output_node.location = (800, 0)
+
+    # Pixel-centered frame->U mapping (index = frame_current - 1, U =
+    # (index+0.5)/nr_of_files) - a small, usually-unnoticeable blur for
+    # smoothly-varying data, but very visible for anything that can swing
+    # sharply in a single frame step (verified empirically here, back when
+    # this function was first built: the un-centered convention was
+    # blending ~44% of frame 2's very different L1_dist_from_CM value into
+    # frame 1's position). add_geo_nodes_profile originally used a less
+    # precise 'frame'/(nr_of_files+1) convention and eventually hit this
+    # same class of bug on fast-changing r1/r2 during active mass transfer
+    # (see [[tulips3d-binary-bugs]]/testing/NOTES.md) - it was later fixed
+    # to use this identical convention, so both functions now agree.
+    frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-1200, 0)
+    # FunctionNodeInputVector stores its value in "vector", not
+    # "default_value" - can't use _add_frame_driver (which drives
+    # "default_value"), matches the driver setup in add_geo_nodes_profile.
+    dr = frame_input_vector_node.driver_add("vector", 0).driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = 'frame - 1 + 0.5'
+
+    scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-1000, 0)
+    scale_frame_vector_node.inputs[3].default_value = 1./nr_of_files
+
+    dist_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    dist_texture_node.location = (-700, -300)
+    # EXTEND (clamp), not the default REPEAT: L1_dist_from_CM can jump
+    # dramatically between the first couple of frames (e.g. the binary
+    # separation itself changing fast early in a run) - under REPEAT, frame 1
+    # (near the texture's left edge) blends with the wrapped-around last
+    # frame under Linear interpolation, causing a wildly wrong position right
+    # at the start of the animation.
+    dist_texture_node.extension = 'EXTEND'
+    image_node_dist = node_group.nodes.new("GeometryNodeInputImage")
+    image_node_dist.location = (-1000, -300)
+    image_node_dist.image = img_dist
+
+    sep_dist_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    sep_dist_text_node.location = (-400, -300)
+
+    scale_dist_math_node = node_group.nodes.new("ShaderNodeMath")
+    scale_dist_math_node.location = (-200, -300)
+    scale_dist_math_node.operation = "MULTIPLY"
+    scale_dist_math_node.inputs[1].default_value = distance_texture_max_value * base_mesh_radius
+
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(scale_dist_math_node.inputs[1], distance_texture_max_value * base_mesh_radius, \
+                                 binary_scale_source_obj)
+
+    combine_dist_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
+    combine_dist_text_node.location = (0, -300)
+
+    # Constant, small marker size - also binaryScale-driven so it stays
+    # proportionally visible as the system is scaled, matching everything
+    # else in the scene.
+    marker_scale_node = node_group.nodes.new("ShaderNodeCombineXYZ")
+    marker_scale_node.location = (0, -100)
+    marker_scale_node.inputs[0].default_value = base_mesh_radius * marker_scale
+    marker_scale_node.inputs[1].default_value = base_mesh_radius * marker_scale
+    marker_scale_node.inputs[2].default_value = base_mesh_radius * marker_scale
+    if binary_scale_source_obj is not None:
+        for i in range(3):
+            add_binary_scale_driver(marker_scale_node.inputs[i], base_mesh_radius * marker_scale, binary_scale_source_obj)
+
+    transform_node = node_group.nodes.new("GeometryNodeTransform")
+    transform_node.location = (400, 0)
+
+    links = node_group.links
+    links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+    links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
+    links.new(image_node_dist.outputs[0], dist_texture_node.inputs[0])
+    links.new(dist_texture_node.outputs[0], sep_dist_text_node.inputs[0])
+    links.new(sep_dist_text_node.outputs[0], scale_dist_math_node.inputs[0])
+    links.new(scale_dist_math_node.outputs[0], combine_dist_text_node.inputs[0])
+    links.new(combine_dist_text_node.outputs[0], transform_node.inputs["Translation"])
+    links.new(marker_scale_node.outputs[0], transform_node.inputs["Scale"])
+    links.new(input_node.outputs[0], transform_node.inputs[0])
+    links.new(transform_node.outputs[0], output_node.inputs[0])
+
+# ######################################################
+# Prototype: the full Roche potential "landscape" (height-field surface)
+# ######################################################
+def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max_value, \
+                    x_range, y_range, n_x, n_y, \
+                    separation_texture_path, separation_texture_max_value, \
+                    r1_texture_path=None, r1_texture_max_value=1.0, \
+                    nr_of_files=498, height_scale=0.3, z_offset=2.0, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+    '''Prototype (Ben: "reproduce the 3d plotted full roche potential in
+    Blender", "clamp the peaks so they are not the most extreme points
+    anymore" -> gravitational softening, see roche_lobe.py): deforms the
+    flat grid from tulips3dGeometrySimple.make_roche_potential_surface_mesh
+    into a height-field surface plot of the whole Roche potential, sampling
+    a baked (theta x phi)-style image SEQUENCE (one EXR per frame, see
+    DataPrepTulips3D.roche_lobe.roche_potential_surface_grid /
+    save_to_texture's "rochelobe_potential" baking) for the per-vertex
+    height, exactly like add_geo_nodes_profile's Roche-lobe-curve shape mode
+    - but simpler: since this mesh is a plain open grid (not a closed loop
+    with a ribbon offset baked into its rest position), each vertex's grid
+    (u,v) is derived directly from its own rest X/Y position via linear
+    remapping - no stored PathTheta/PathSide-style attributes needed at all.
+
+    x_range/y_range/n_x/n_y must match what
+    roche_potential_surface_grid/make_roche_potential_surface_mesh were
+    built with, so the mesh and texture line up.
+
+    X/Y are scaled by the CURRENT separation (re-using the "binary_separation"
+    texture already baked via the generic data_t path - no new texture
+    needed for this part) so the whole landscape's footprint grows/shrinks
+    with the system, same as everything else. height_scale is a purely
+    visual multiplier (Phi has no physical "Rsun-like" unit to convert to) -
+    a tunable knob, not read from any physical calibration. z_offset lifts
+    the whole surface above the actual star system (in Blender units, before
+    binaryScale scaling) so it reads as a separate floating landscape
+    rather than being spatially confused with the real 3D star positions -
+    matching how the reference image stacks the 3D surface above its 2D
+    contour-plot floor rather than overlapping them.
+
+    r1_texture_path/r1_texture_max_value (Ben: "I want it to be perfectly
+    laid over the two stars" - the surface previously used its OWN roche
+    coordinate frame, star 1 at x=0/star 2 at x=1*separation, uncentered -
+    but the actual star objects sit CM-centered, star 1 at -r1, star 2 at
+    +r2 (add_geo_nodes_profile's distance_sign convention). Since
+    r1 == x_com*separation exactly (r1 is star 1's physical distance to the
+    CM, and x_com=q/(1+q) is precisely that same fraction of the separation
+    in dimensionless roche units - verified numerically against real MESA
+    data), subtracting r1(t) (scaled the same way as the XY footprint) from
+    the scaled X coordinate re-centers the whole landscape on the CM,
+    landing star 1/star 2's own peaks exactly on the real star positions. If
+    not given, falls back to the old uncentered behavior (for callers not
+    yet passing it).'''
+    img_height = load_texture(height_texture_path)
+    img_height.source = 'SEQUENCE'
+    img_height.colorspace_settings.name = 'Non-Color'
+    img_sep = load_texture(separation_texture_path)
+    img_r1 = load_texture(r1_texture_path) if r1_texture_path is not None else None
+
+    node_group_name = "NodeGroup"
+    node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
+
+    mod_name = "mod_PotentialSurface"
+    geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
+    geom_mod.node_group = node_group
+
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    input_node = node_group.nodes.new('NodeGroupInput')
+    input_node.location = (-200, 0)
+    output_node = node_group.nodes.new('NodeGroupOutput')
+    output_node.location = (1600, 0)
+
+    # --- Derive this vertex's (u, v) grid coordinate directly from its rest
+    # X/Y position (no stored attributes needed - a plain open grid, unlike
+    # the Roche lobe tube's ribbon-offset rest position). Pixel-centered,
+    # same reasoning as everywhere else that samples a baked (i,j) grid.
+    pos_node = node_group.nodes.new('GeometryNodeInputPosition')
+    pos_node.location = (-1400, -300)
+    sep_pos = node_group.nodes.new('ShaderNodeSeparateXYZ')
+    sep_pos.location = (-1200, -300)
+
+    x_frac = node_group.nodes.new('ShaderNodeMath')
+    x_frac.operation = 'MULTIPLY_ADD'
+    x_frac.location = (-1000, -200)
+    x_frac.inputs[1].default_value = 1. / (x_range[1] - x_range[0])
+    x_frac.inputs[2].default_value = -x_range[0] / (x_range[1] - x_range[0])
+
+    y_frac = node_group.nodes.new('ShaderNodeMath')
+    y_frac.operation = 'MULTIPLY_ADD'
+    y_frac.location = (-1000, -400)
+    y_frac.inputs[1].default_value = 1. / (y_range[1] - y_range[0])
+    y_frac.inputs[2].default_value = -y_range[0] / (y_range[1] - y_range[0])
+
+    u_col = node_group.nodes.new('ShaderNodeMath')
+    u_col.operation = 'MULTIPLY_ADD'
+    u_col.location = (-800, -200)
+    u_col.inputs[1].default_value = float(n_x - 1)
+    u_col.inputs[2].default_value = 0.5
+
+    u_final = node_group.nodes.new('ShaderNodeMath')
+    u_final.operation = 'DIVIDE'
+    u_final.location = (-600, -200)
+    u_final.inputs[1].default_value = float(n_x)
+
+    # V row axis runs opposite to the row index used to build it - same
+    # empirically-confirmed flip as the Roche lobe shape/curve texture.
+    v_flip = node_group.nodes.new('ShaderNodeMath')
+    v_flip.operation = 'SUBTRACT'
+    v_flip.location = (-800, -400)
+    v_flip.inputs[0].default_value = 1.0
+
+    v_row = node_group.nodes.new('ShaderNodeMath')
+    v_row.operation = 'MULTIPLY_ADD'
+    v_row.location = (-600, -400)
+    v_row.inputs[1].default_value = float(n_y - 1)
+    v_row.inputs[2].default_value = 0.5
+
+    v_final = node_group.nodes.new('ShaderNodeMath')
+    v_final.operation = 'DIVIDE'
+    v_final.location = (-400, -400)
+    v_final.inputs[1].default_value = float(n_y)
+
+    uv_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    uv_combine.location = (-200, -300)
+
+    # --- Sample the baked per-frame height grid ---
+    height_image_input = node_group.nodes.new('GeometryNodeInputImage')
+    height_image_input.image = img_height
+    height_image_input.location = (-400, -600)
+
+    height_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+    height_tex_node.location = (0, -500)
+    height_tex_node.extension = 'EXTEND'
+    height_tex_node.interpolation = 'Linear'
+    _add_frame_driver(height_tex_node.inputs['Frame'], expression='frame - 1')
+
+    height_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
+    height_sep_color.location = (200, -500)
+
+    # Reconstruct the real (dimensionless, negative) Phi value, then invert
+    # sign and apply a purely-visual height scale.
+    height_unnorm = node_group.nodes.new('ShaderNodeMath')
+    height_unnorm.operation = 'MULTIPLY'
+    height_unnorm.location = (400, -500)
+    height_unnorm.inputs[1].default_value = height_texture_max_value
+
+    height_scaled = node_group.nodes.new('ShaderNodeMath')
+    height_scaled.operation = 'MULTIPLY'
+    height_scaled.location = (600, -500)
+    # NO sign flip - height = +Phi directly (Ben, after seeing the first
+    # prototype: "why hills and not valleys? [reference image] clearly
+    # shows valleys" - correct: Phi is negative everywhere and plunges
+    # toward -infinity right at each star (a deep well) as well as far from
+    # the system (the centrifugal term), with a less-negative "plateau" in
+    # between where L4/L5 sit - plotting -Phi (my original, WRONG choice)
+    # inverts this into two tall peaks with a valley in between, which is
+    # backwards and hides exactly the "L1 is a saddle/pass connecting two
+    # wells" intuition the surface is meant to convey). Also multiplied by
+    # base_mesh_radius (Phi itself has no inherent Blender-unit scale, but
+    # the XY footprint below IS scaled by separation*base_mesh_radius,
+    # potentially thousands of units - without this, the height would be
+    # comparatively minuscule and the surface would look nearly flat).
+    height_scaled.inputs[1].default_value = height_scale * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        # Also binaryScale-driven, same as xy_scale_math/z_offset_math below -
+        # otherwise dragging the shared binaryScale slider would rescale the
+        # footprint and z-offset but leave the height fixed, breaking the
+        # landscape's proportions.
+        add_binary_scale_driver(height_scaled.inputs[1], height_scale * base_mesh_radius, binary_scale_source_obj)
+
+    # --- X/Y footprint scaled by the current separation (re-using the
+    # already-baked binary_separation texture - the same single-packed-
+    # texture convention add_geo_nodes_profile's distance handling uses,
+    # with the more precise pixel-centered frame->U mapping the L1 marker
+    # introduced, since this is new/isolated code with no shared convention
+    # to preserve). ---
+    frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-1400, -900)
+    dr = frame_input_vector_node.driver_add("vector", 0).driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = 'frame - 1 + 0.5'
+
+    scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-1200, -900)
+    scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
+
+    sep_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    sep_texture_node.location = (-800, -900)
+    sep_texture_node.extension = 'EXTEND'
+    sep_image_input = node_group.nodes.new("GeometryNodeInputImage")
+    sep_image_input.image = img_sep
+    sep_image_input.location = (-1000, -900)
+
+    sep_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    sep_sep_xyz.location = (-600, -900)
+
+    xy_scale_math = node_group.nodes.new("ShaderNodeMath")
+    xy_scale_math.operation = "MULTIPLY"
+    xy_scale_math.location = (-400, -900)
+    xy_scale_math.inputs[1].default_value = separation_texture_max_value * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(xy_scale_math.inputs[1], separation_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+
+    xy_scale_vec = node_group.nodes.new('ShaderNodeVectorMath')
+    xy_scale_vec.operation = 'SCALE'
+    xy_scale_vec.location = (-200, -900)
+
+    # Fixed Z-offset lifting the whole surface above the real star system -
+    # also binaryScale-driven so it stays proportionally placed as the
+    # system is rescaled.
+    # No field input at all - inputs[0] stays at its default 1.0, so the
+    # output is exactly inputs[1]'s (possibly driver-overridden) value, a
+    # plain constant unrelated to the per-vertex height.
+    z_offset_math = node_group.nodes.new('ShaderNodeMath')
+    z_offset_math.operation = 'MULTIPLY'
+    z_offset_math.location = (600, -900)
+    z_offset_math.inputs[0].default_value = 1.0
+    z_offset_math.inputs[1].default_value = base_mesh_radius * z_offset
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(z_offset_math.inputs[1], base_mesh_radius * z_offset, binary_scale_source_obj)
+
+    xyz_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    xyz_combine.location = (800, -700)
+
+    # Re-center the footprint on the CM (Ben: "lay it perfectly over the two
+    # stars"): the grid's own coordinate frame has star 1 at x=0/star 2 at
+    # x=1*separation, but the actual star objects sit CM-centered (star 1 at
+    # -r1, star 2 at +r2). r1 == x_com*separation exactly (verified against
+    # real MESA data), so subtracting r1(t)'s own scaled value from the
+    # already-separation-scaled X re-centers it, landing both peaks exactly
+    # on the real stars. Reuses the same frame-sampling vector as the
+    # separation texture (same single-packed-across-frames convention).
+    if img_r1 is not None:
+        r1_image_input = node_group.nodes.new("GeometryNodeInputImage")
+        r1_image_input.image = img_r1
+        r1_image_input.location = (-1000, -1100)
+
+        r1_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+        r1_texture_node.location = (-800, -1100)
+        r1_texture_node.extension = 'EXTEND'
+
+        r1_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+        r1_sep_xyz.location = (-600, -1100)
+
+        r1_scale_math = node_group.nodes.new("ShaderNodeMath")
+        r1_scale_math.operation = "MULTIPLY"
+        r1_scale_math.location = (-400, -1100)
+        r1_scale_math.inputs[1].default_value = r1_texture_max_value * base_mesh_radius
+        if binary_scale_source_obj is not None:
+            add_binary_scale_driver(r1_scale_math.inputs[1], r1_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+
+        xy_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+        xy_sep_xyz.location = (-200, -1000)
+
+        x_shifted = node_group.nodes.new("ShaderNodeMath")
+        x_shifted.operation = 'SUBTRACT'
+        x_shifted.location = (0, -1000)
+
+        xy_shifted_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+        xy_shifted_combine.location = (200, -1000)
+
+    final_pos = node_group.nodes.new('ShaderNodeVectorMath')
+    final_pos.operation = 'ADD'
+    final_pos.location = (1000, -400)
+
+    set_position = node_group.nodes.new('GeometryNodeSetPosition')
+    set_position.location = (1300, 0)
+
+    links = node_group.links
+    links.new(pos_node.outputs[0], sep_pos.inputs[0])
+    links.new(sep_pos.outputs['X'], x_frac.inputs[0])
+    links.new(x_frac.outputs[0], u_col.inputs[0])
+    links.new(u_col.outputs[0], u_final.inputs[0])
+
+    links.new(sep_pos.outputs['Y'], y_frac.inputs[0])
+    links.new(y_frac.outputs[0], v_flip.inputs[1])
+    links.new(v_flip.outputs[0], v_row.inputs[0])
+    links.new(v_row.outputs[0], v_final.inputs[0])
+
+    links.new(u_final.outputs[0], uv_combine.inputs[0])
+    links.new(v_final.outputs[0], uv_combine.inputs[1])
+
+    links.new(height_image_input.outputs[0], height_tex_node.inputs['Image'])
+    links.new(uv_combine.outputs[0], height_tex_node.inputs['Vector'])
+    links.new(height_tex_node.outputs['Color'], height_sep_color.inputs[0])
+    links.new(height_sep_color.outputs['Red'], height_unnorm.inputs[0])
+    links.new(height_unnorm.outputs[0], height_scaled.inputs[0])
+
+    links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+    links.new(scale_frame_vector_node.outputs[0], sep_texture_node.inputs[1])
+    links.new(sep_image_input.outputs[0], sep_texture_node.inputs[0])
+    links.new(sep_texture_node.outputs[0], sep_sep_xyz.inputs[0])
+    links.new(sep_sep_xyz.outputs[0], xy_scale_math.inputs[0])
+    links.new(xy_scale_math.outputs[0], xy_scale_vec.inputs[3])
+    links.new(pos_node.outputs[0], xy_scale_vec.inputs[0])
+
+    if img_r1 is not None:
+        links.new(r1_image_input.outputs[0], r1_texture_node.inputs['Image'])
+        links.new(scale_frame_vector_node.outputs[0], r1_texture_node.inputs['Vector'])
+        links.new(r1_texture_node.outputs['Color'], r1_sep_xyz.inputs[0])
+        links.new(r1_sep_xyz.outputs['X'], r1_scale_math.inputs[0])
+
+        links.new(xy_scale_vec.outputs[0], xy_sep_xyz.inputs[0])
+        links.new(xy_sep_xyz.outputs['X'], x_shifted.inputs[0])
+        links.new(r1_scale_math.outputs[0], x_shifted.inputs[1])
+        links.new(x_shifted.outputs[0], xy_shifted_combine.inputs[0])
+        links.new(xy_sep_xyz.outputs['Y'], xy_shifted_combine.inputs[1])
+        links.new(xy_sep_xyz.outputs['Z'], xy_shifted_combine.inputs[2])
+
+        links.new(xy_shifted_combine.outputs[0], final_pos.inputs[0])
+    else:
+        links.new(xy_scale_vec.outputs[0], final_pos.inputs[0])
+    links.new(xyz_combine.outputs[0], final_pos.inputs[1])
+    links.new(height_scaled.outputs[0], xyz_combine.inputs[2])
+
+    links.new(input_node.outputs[0], set_position.inputs[0])
+    links.new(final_pos.outputs[0], set_position.inputs['Position'])
+    links.new(set_position.outputs[0], output_node.inputs[0])
+
+    # z_offset is added as a constant lift on top of everything (separate
+    # Transform, simplest way to add a flat constant not tied to any field).
+    lift_transform = node_group.nodes.new('GeometryNodeTransform')
+    lift_transform.location = (1450, 0)
+    lift_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    lift_combine.location = (1300, -200)
+    links.new(z_offset_math.outputs[0], lift_combine.inputs[2])
+    links.new(lift_combine.outputs[0], lift_transform.inputs['Translation'])
+    # Re-route output through the lift transform
+    for link in list(output_node.inputs[0].links):
+        node_group.links.remove(link)
+    links.new(set_position.outputs[0], lift_transform.inputs[0])
+    links.new(lift_transform.outputs[0], output_node.inputs[0])
+
+
+def add_geo_nodes_z_lift(obj, height_texture_path, height_texture_max_value, \
+                    nr_of_files=498, height_scale=0.3, z_offset=2.0, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+    '''Rigidly translates the WHOLE mesh in Z by
+    height = Phi*height_scale*base_mesh_radius + z_offset*base_mesh_radius
+    (binaryScale-driven throughout if binary_scale_source_obj is given) -
+    the exact same height/z_offset formula add_geo_nodes_potential_surface
+    uses for its per-vertex height field, but applied here as a single flat
+    shift to a mesh that's already correctly shaped/positioned in XY (e.g. a
+    duplicate of the Roche-lobe curve). Used to project the already-correct
+    Roche-lobe boundary - which is by definition the equipotential through
+    L1 - onto the potential landscape at its own elevation for that
+    potential value (Ben: "draw the equipotential that goes through the L1
+    point in the grid"), without touching the original 3D tube's position at
+    all: stack this as an EXTRA modifier on a separate duplicate object, not
+    on the original Roche-lobe tube.
+
+    height_texture_path here is expected to be a single-packed-across-frames
+    scalar texture of Phi AT L1 (one value per frame, not a full grid -
+    every point on the Roche-lobe boundary sits at exactly this one
+    potential value by construction), baked the same way as
+    binary_separation - not the (n_y,n_x) height_texture_path used by
+    add_geo_nodes_potential_surface.'''
+    img_height = load_texture(height_texture_path)
+
+    node_group_name = "NodeGroup"
+    node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
+
+    mod_name = "mod_ZLift"
+    geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
+    geom_mod.node_group = node_group
+
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    input_node = node_group.nodes.new('NodeGroupInput')
+    input_node.location = (-1000, 0)
+    output_node = node_group.nodes.new('NodeGroupOutput')
+    output_node.location = (600, 0)
+
+    frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-1000, -400)
+    dr = frame_input_vector_node.driver_add("vector", 0).driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = 'frame - 1 + 0.5'
+
+    scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-800, -400)
+    scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
+
+    height_image_input = node_group.nodes.new("GeometryNodeInputImage")
+    height_image_input.image = img_height
+    height_image_input.location = (-800, -600)
+
+    height_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    height_texture_node.location = (-600, -400)
+    height_texture_node.extension = 'EXTEND'
+
+    height_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    height_sep_xyz.location = (-400, -400)
+
+    height_unnorm = node_group.nodes.new('ShaderNodeMath')
+    height_unnorm.operation = 'MULTIPLY'
+    height_unnorm.location = (-200, -400)
+    height_unnorm.inputs[1].default_value = height_texture_max_value
+
+    height_scaled = node_group.nodes.new('ShaderNodeMath')
+    height_scaled.operation = 'MULTIPLY'
+    height_scaled.location = (0, -400)
+    # NO sign flip - height = +Phi directly, matching
+    # add_geo_nodes_potential_surface's height_scaled exactly (must use the
+    # identical convention or this ring would land at the wrong elevation
+    # relative to the surface it's meant to sit flush on).
+    height_scaled.inputs[1].default_value = height_scale * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(height_scaled.inputs[1], height_scale * base_mesh_radius, binary_scale_source_obj)
+
+    z_offset_math = node_group.nodes.new('ShaderNodeMath')
+    z_offset_math.operation = 'MULTIPLY'
+    z_offset_math.location = (0, -600)
+    z_offset_math.inputs[0].default_value = 1.0
+    z_offset_math.inputs[1].default_value = base_mesh_radius * z_offset
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(z_offset_math.inputs[1], base_mesh_radius * z_offset, binary_scale_source_obj)
+
+    total_lift = node_group.nodes.new('ShaderNodeMath')
+    total_lift.operation = 'ADD'
+    total_lift.location = (200, -500)
+
+    lift_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    lift_combine.location = (400, -300)
+
+    lift_transform = node_group.nodes.new('GeometryNodeTransform')
+    lift_transform.location = (400, 0)
+
+    links = node_group.links
+    links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+    links.new(height_image_input.outputs[0], height_texture_node.inputs['Image'])
+    links.new(scale_frame_vector_node.outputs[0], height_texture_node.inputs['Vector'])
+    links.new(height_texture_node.outputs['Color'], height_sep_xyz.inputs[0])
+    links.new(height_sep_xyz.outputs['X'], height_unnorm.inputs[0])
+    links.new(height_unnorm.outputs[0], height_scaled.inputs[0])
+
+    links.new(height_scaled.outputs[0], total_lift.inputs[0])
+    links.new(z_offset_math.outputs[0], total_lift.inputs[1])
+    links.new(total_lift.outputs[0], lift_combine.inputs[2])
+    links.new(lift_combine.outputs[0], lift_transform.inputs['Translation'])
+
+    links.new(input_node.outputs[0], lift_transform.inputs[0])
+    links.new(lift_transform.outputs[0], output_node.inputs[0])
+
+
+def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, ring_y_max_value, n_theta, \
+                    height_texture_path, height_texture_max_value, \
+                    r1_texture_path, r1_texture_max_value, \
+                    nr_of_files=498, height_scale=0.3, z_offset=2.0, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+    '''Deforms make_equipotential_ring_mesh's bare closed loop into the L2 or
+    L3 "outer" equipotential ring (see
+    DataPrepTulips3D.roche_lobe.equipotential_boundary_xy) - a closed contour
+    around BOTH stars, drawn at its own (softened) potential's elevation on
+    the landscape, same spirit as add_geo_nodes_z_lift's L1 ring but for a
+    shape that has no pre-existing correctly-positioned object to duplicate
+    (L2/L3 don't have their own tube objects) and isn't a simple radius-from-
+    one-star function of angle (so it can't reuse add_geo_nodes_profile's
+    shape-texture mode either) - built from scratch here instead.
+
+    Each vertex gets its OWN (x,y) directly from the baked ring texture,
+    indexed by the vertex's own Index (0..n_theta-1, via
+    GeometryNodeInputIndex) rather than anything derived from rest position
+    or a stored attribute - simplest option available since there's no
+    "theta from a fixed center" to derive it from anyway (see
+    equipotential_boundary_xy's docstring: the shape isn't star-shaped from
+    any single center for realistic mass ratios). ring_texture_path is a 2-
+    channel (R=x, G=y) SEQUENCE (one baked frame per image, like
+    height_texture_path in add_geo_nodes_potential_surface), already
+    separation-scaled AND in physical Rsun units by the DataPrepTulips3D
+    side (baked as ring_l2/l3 * sep[:,None,None]) - unlike the main
+    surface's rest-position-derived XY, so this does NOT re-sample/re-scale
+    by a separation texture at all, just converts Rsun -> Blender units via
+    base_mesh_radius after the r1 shift below.
+
+    r1_texture_path re-centers on the CM exactly like
+    add_geo_nodes_potential_surface's own r1 shift (same reasoning: the
+    baked ring's own (x,y) frame has star 1 at the origin, but the actual
+    star objects are CM-centered) - subtracted in Rsun, before the
+    Rsun->Blender-units conversion.
+
+    height_texture_path/height_texture_max_value should be the matching
+    phi_l2_softened or phi_l3_softened scalar texture (one value per frame,
+    like phi_l1_softened) - same height/z_offset formula as
+    add_geo_nodes_z_lift, just computed from scratch here rather than
+    stacked as a separate rigid-lift modifier, since this function already
+    builds the XY position from nothing (no pre-existing shape to lift).'''
+    img_ring = load_texture(ring_texture_path)
+    img_ring.source = 'SEQUENCE'
+    img_ring.colorspace_settings.name = 'Non-Color'
+    img_height = load_texture(height_texture_path)
+    img_r1 = load_texture(r1_texture_path)
+
+    node_group_name = "NodeGroup"
+    node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
+
+    mod_name = "mod_EquipotentialRing"
+    geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
+    geom_mod.node_group = node_group
+
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    input_node = node_group.nodes.new('NodeGroupInput')
+    input_node.location = (-1600, 0)
+    output_node = node_group.nodes.new('NodeGroupOutput')
+    output_node.location = (1400, 0)
+
+    # --- Per-vertex (x,y) from the ring texture, indexed by the vertex's
+    # own Index (pixel-centered: (index+0.5)/n_theta) ---
+    index_node = node_group.nodes.new('GeometryNodeInputIndex')
+    index_node.location = (-1600, -400)
+
+    u_col = node_group.nodes.new('ShaderNodeMath')
+    u_col.operation = 'ADD'
+    u_col.location = (-1400, -400)
+    u_col.inputs[1].default_value = 0.5
+
+    u_final = node_group.nodes.new('ShaderNodeMath')
+    u_final.operation = 'DIVIDE'
+    u_final.location = (-1200, -400)
+    u_final.inputs[1].default_value = float(n_theta)
+
+    uv_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    uv_combine.location = (-1000, -400)
+    uv_combine.inputs[1].default_value = 0.5  # V doesn't matter for a 1-row image; frame handled via the Frame socket below
+
+    ring_image_input = node_group.nodes.new('GeometryNodeInputImage')
+    ring_image_input.image = img_ring
+    ring_image_input.location = (-1000, -600)
+
+    ring_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+    ring_tex_node.location = (-800, -500)
+    ring_tex_node.extension = 'EXTEND'
+    ring_tex_node.interpolation = 'Linear'
+    _add_frame_driver(ring_tex_node.inputs['Frame'], expression='frame - 1')
+
+    ring_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
+    ring_sep_color.location = (-600, -500)
+
+    x_unnorm = node_group.nodes.new('ShaderNodeMath')
+    x_unnorm.operation = 'MULTIPLY'
+    x_unnorm.location = (-400, -450)
+    x_unnorm.inputs[1].default_value = ring_x_max_value
+
+    y_unnorm = node_group.nodes.new('ShaderNodeMath')
+    y_unnorm.operation = 'MULTIPLY'
+    y_unnorm.location = (-400, -600)
+    y_unnorm.inputs[1].default_value = ring_y_max_value
+
+    # --- r1(t) shift (Rsun), same single-packed-across-frames convention
+    # and CM-recentering reasoning as add_geo_nodes_potential_surface ---
+    frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-1600, -900)
+    dr = frame_input_vector_node.driver_add("vector", 0).driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = 'frame - 1 + 0.5'
+
+    scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-1400, -900)
+    scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
+
+    r1_image_input = node_group.nodes.new("GeometryNodeInputImage")
+    r1_image_input.image = img_r1
+    r1_image_input.location = (-1200, -1000)
+
+    r1_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    r1_texture_node.location = (-1000, -900)
+    r1_texture_node.extension = 'EXTEND'
+
+    r1_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    r1_sep_xyz.location = (-800, -900)
+
+    r1_scale_math = node_group.nodes.new("ShaderNodeMath")
+    r1_scale_math.operation = "MULTIPLY"
+    r1_scale_math.location = (-600, -900)
+    r1_scale_math.inputs[1].default_value = r1_texture_max_value  # already Rsun, no base_mesh_radius here - applied once, below, to the whole XY result
+
+    x_shifted = node_group.nodes.new('ShaderNodeMath')
+    x_shifted.operation = 'SUBTRACT'
+    x_shifted.location = (-200, -450)
+
+    # --- Rsun -> Blender units (binaryScale-driven), then combine with Z ---
+    xy_units_math = node_group.nodes.new('ShaderNodeMath')
+    xy_units_math.operation = 'MULTIPLY'
+    xy_units_math.location = (0, -450)
+    xy_units_math.inputs[1].default_value = base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(xy_units_math.inputs[1], base_mesh_radius, binary_scale_source_obj)
+
+    y_units_math = node_group.nodes.new('ShaderNodeMath')
+    y_units_math.operation = 'MULTIPLY'
+    y_units_math.location = (0, -600)
+    y_units_math.inputs[1].default_value = base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(y_units_math.inputs[1], base_mesh_radius, binary_scale_source_obj)
+
+    # --- Height (constant per frame - the whole point of an equipotential -
+    # same formula as add_geo_nodes_z_lift/add_geo_nodes_potential_surface) ---
+    height_image_input = node_group.nodes.new("GeometryNodeInputImage")
+    height_image_input.image = img_height
+    height_image_input.location = (-1200, -1300)
+
+    height_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    height_texture_node.location = (-1000, -1300)
+    height_texture_node.extension = 'EXTEND'
+
+    height_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    height_sep_xyz.location = (-800, -1300)
+
+    height_unnorm = node_group.nodes.new('ShaderNodeMath')
+    height_unnorm.operation = 'MULTIPLY'
+    height_unnorm.location = (-600, -1300)
+    height_unnorm.inputs[1].default_value = height_texture_max_value
+
+    height_scaled = node_group.nodes.new('ShaderNodeMath')
+    height_scaled.operation = 'MULTIPLY'
+    height_scaled.location = (-400, -1300)
+    height_scaled.inputs[1].default_value = height_scale * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(height_scaled.inputs[1], height_scale * base_mesh_radius, binary_scale_source_obj)
+
+    z_offset_math = node_group.nodes.new('ShaderNodeMath')
+    z_offset_math.operation = 'MULTIPLY'
+    z_offset_math.location = (-400, -1450)
+    z_offset_math.inputs[0].default_value = 1.0
+    z_offset_math.inputs[1].default_value = base_mesh_radius * z_offset
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(z_offset_math.inputs[1], base_mesh_radius * z_offset, binary_scale_source_obj)
+
+    total_z = node_group.nodes.new('ShaderNodeMath')
+    total_z.operation = 'ADD'
+    total_z.location = (-200, -1350)
+
+    final_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    final_combine.location = (200, -600)
+
+    set_position = node_group.nodes.new('GeometryNodeSetPosition')
+    set_position.location = (500, 0)
+
+    links = node_group.links
+    links.new(index_node.outputs[0], u_col.inputs[0])
+    links.new(u_col.outputs[0], u_final.inputs[0])
+    links.new(u_final.outputs[0], uv_combine.inputs[0])
+
+    links.new(ring_image_input.outputs[0], ring_tex_node.inputs['Image'])
+    links.new(uv_combine.outputs[0], ring_tex_node.inputs['Vector'])
+    links.new(ring_tex_node.outputs['Color'], ring_sep_color.inputs[0])
+    links.new(ring_sep_color.outputs['Red'], x_unnorm.inputs[0])
+    links.new(ring_sep_color.outputs['Green'], y_unnorm.inputs[0])
+
+    links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+    links.new(scale_frame_vector_node.outputs[0], r1_texture_node.inputs[1])
+    links.new(r1_image_input.outputs[0], r1_texture_node.inputs[0])
+    links.new(r1_texture_node.outputs[0], r1_sep_xyz.inputs[0])
+    links.new(r1_sep_xyz.outputs['X'], r1_scale_math.inputs[0])
+
+    links.new(x_unnorm.outputs[0], x_shifted.inputs[0])
+    links.new(r1_scale_math.outputs[0], x_shifted.inputs[1])
+
+    links.new(x_shifted.outputs[0], xy_units_math.inputs[0])
+    links.new(y_unnorm.outputs[0], y_units_math.inputs[0])
+
+    links.new(height_image_input.outputs[0], height_texture_node.inputs['Image'])
+    links.new(scale_frame_vector_node.outputs[0], height_texture_node.inputs['Vector'])
+    links.new(height_texture_node.outputs['Color'], height_sep_xyz.inputs[0])
+    links.new(height_sep_xyz.outputs['X'], height_unnorm.inputs[0])
+    links.new(height_unnorm.outputs[0], height_scaled.inputs[0])
+    links.new(height_scaled.outputs[0], total_z.inputs[0])
+    links.new(z_offset_math.outputs[0], total_z.inputs[1])
+
+    links.new(xy_units_math.outputs[0], final_combine.inputs[0])
+    links.new(y_units_math.outputs[0], final_combine.inputs[1])
+    links.new(total_z.outputs[0], final_combine.inputs[2])
+
+    links.new(input_node.outputs[0], set_position.inputs[0])
+    links.new(final_combine.outputs[0], set_position.inputs['Position'])
+    links.new(set_position.outputs[0], output_node.inputs[0])
+
+
+def add_wireframe_modifier(ob, thickness=1.0, binary_scale_source_obj=None, base_thickness=1.0):
+    '''Adds a Wireframe modifier (converts the mesh's edges into actual thin
+    tube geometry) after the geometry-nodes modifier already on ob, so it
+    picks up the height-displaced shape rather than the flat rest grid. This
+    is real renderable geometry (works in both viewport and final render,
+    regardless of viewport shading mode) - not a shader-only wireframe look.
+    thickness is in absolute Blender units; if binary_scale_source_obj is
+    given, thickness instead tracks base_thickness*binaryScale via a driver
+    (same pattern as add_binary_scale_driver), so the wire stays visually
+    proportional as the whole system is scaled.'''
+    mod = ob.modifiers.new(name="mod_Wireframe", type='WIREFRAME')
+    mod.thickness = thickness
+    mod.use_replace = True  # replace the original faces with wire geometry, not add wire on top
+    if binary_scale_source_obj is not None:
+        fcurve = mod.driver_add("thickness")
+        dr = fcurve.driver
+        var = dr.variables.new()
+        var.name = "binaryScale"
+        var.targets[0].id = binary_scale_source_obj
+        var.targets[0].data_path = "binaryScale"
+        dr.expression = f"{base_thickness} * binaryScale"
+    return mod
+
+
+def add_skin_modifier(ob, radius=0.15, binary_scale_source_obj=None, base_thickness=None):
+    '''Adds a Skin modifier - unlike add_wireframe_modifier, this works on a
+    mesh with LOOSE edges and no faces at all (verified: Blender's Wireframe
+    modifier silently produces EMPTY geometry on an edge-only mesh - it only
+    wireframes the edges of existing faces, not bare edges - while Skin
+    correctly turns any edge skeleton, loose or not, into a tube). Used for
+    the L2/L3 equipotential rings (make_equipotential_ring_mesh builds a
+    bare closed loop of edges, no faces, since there's no natural "face" to
+    wireframe there unlike the potential surface's quad grid).
+
+    If binary_scale_source_obj is given, EVERY skin vertex's radius (both
+    of its two components) gets its own driver reading
+    base_thickness*binaryScale (matching add_binary_scale_driver's
+    expression convention) - Skin modifier stores radius per-vertex in a
+    custom mesh data layer rather than a single modifier input socket, so
+    unlike add_wireframe_modifier's one-driver-on-the-modifier shortcut,
+    this needs one pair of drivers per vertex. Otherwise radius is a plain
+    constant.'''
+    mod = ob.modifiers.new(name="mod_Skin", type='SKIN')
+    if ob.data.skin_vertices:
+        for skin_vert in ob.data.skin_vertices[0].data:
+            skin_vert.radius = (radius, radius)
+            if binary_scale_source_obj is not None:
+                for axis in (0, 1):
+                    dr = skin_vert.driver_add("radius", axis).driver
+                    var = dr.variables.new()
+                    var.name = "scale"
+                    var.targets[0].id = binary_scale_source_obj
+                    var.targets[0].data_path = "binaryScale"
+                    dr.expression = f"{base_thickness} * scale"
+    return mod
+
+
+def create_material_wireframe(name, color=(0.3, 0.7, 1.0, 1.0), strength=2.0):
+    '''Simple flat/bright emission material for wireframe-rendered prototype
+    geometry (e.g. the Roche potential surface) - no vertex-color/texture
+    input needed, since the shape itself (not a data overlay) is the point.'''
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+    links = mat.node_tree.links
+
+    node_emission = nodes.new(type='ShaderNodeEmission')
+    node_emission.inputs[0].default_value = color
+    node_emission.inputs[1].default_value = strength
+    node_emission.location = -200, 0
+
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+    node_output.location = 100, 0
+
+    links.new(node_emission.outputs[0], node_output.inputs[0])
+    return mat
+
 # ######################################################
 # Materials/Shader to add profiles to the sides of pies
 # ######################################################
@@ -325,7 +1719,15 @@ def update_material_profile(mat, data_texture_path):
 # ######################################################
 # Create material/shader for the outside shell of a pie
 # ######################################################
-def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparency=0.0):
+def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparency=0.0, add_surface_detail=False):
+    '''add_surface_detail=True builds the full "dynamic star surface" shader
+    network via _build_star_surface_shader_network instead of the generic
+    Emission+Transparent+Mix path below - see that function's docstring.
+    Meant for star surfaces (color_attr_name="TeffAttribute"), not the Roche
+    lobes (transparency-based Mdot shells) - pass False there; the surface
+    network doesn't support the transparency slider (it isn't needed for
+    opaque star surfaces, which is the only place add_surface_detail=True is
+    ever used).'''
     mat = bpy.data.materials.new(name)
     mat.blend_method = 'BLEND' # Alpha Blend, Render polygon transparent, depending on alpha channel of the texture.
     mat.use_nodes = True
@@ -336,9 +1738,14 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
     nodes.clear()
 
     node_ver_col = nodes.new(type="ShaderNodeVertexColor")
-    node_ver_col.location = -300, 150
+    node_ver_col.location = -900, 150
     node_ver_col.layer_name = color_attr_name
 
+    links = mat.node_tree.links
+
+    if add_surface_detail:
+        _build_star_surface_shader_network(mat, node_ver_col.outputs[0])
+        return mat
 
     # Emission Shader
     node_emission = nodes.new(type='ShaderNodeEmission')#ShaderNodeBsdfDiffuse')
@@ -357,8 +1764,6 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
     node_output = nodes.new(type='ShaderNodeOutputMaterial')
     node_output.location = 400, 150
 
-    links = mat.node_tree.links
-
     link_vertexcol_emm = links.new(node_ver_col.outputs[0], node_emission.inputs[0])
     link_emm_out = links.new(node_emission.outputs[0], node_mix.inputs[1])
     link_trans_out = links.new(node_trans.outputs[0], node_mix.inputs[2])
@@ -366,7 +1771,457 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
 
     return mat
 
+def _add_frame_driver(socket, index=None, expression='frame'):
+    '''Adds a driver on socket's default_value (or a specific vector/color
+    component if index is given) reading scene.frame_current as the variable
+    "frame". Factors out the boilerplate behind the #frame driver pattern used
+    throughout this file for anything needing a custom (scaled/offset)
+    expression rather than a direct 1:1 frame link.'''
+    fcurve = socket.driver_add("default_value", index) if index is not None else socket.driver_add("default_value")
+    dr = fcurve.driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = expression
+    return dr
 
+def _build_star_surface_shader_network(mat, teff_color_socket):
+    '''Builds the full star-surface shader (all the way to Material Output),
+    ported from Ben's hand-built example file
+    (examples/example_style_outside sphere_of_star.blend, material
+    "outer_shell_mat") - a noise+Voronoi cellular structure combined with a
+    fresnel-driven blend between a textured Principled BSDF and a flat "glow"
+    Emission layer. The example wired all of this up against a throwaway
+    random per-vertex test attribute ("test_surface_colors", generated by a
+    disposable geometry-nodes random-value node just for previewing the
+    look) - this is a straight structural port with every place that example
+    used that placeholder attribute now reading teff_color_socket
+    (TeffAttribute) instead, so the same look responds to the real per-frame
+    MESA Teff data. Every noise/Voronoi parameter, both contrast ramps, the
+    burn/linear-light combines and the fresnel/mix-shader blend are kept
+    exactly as authored there.
+
+    Unlike the old _add_surface_flare_detail (which returned a Color socket
+    for the caller to feed into its own Emission node), this function owns
+    the whole shader tree itself - the example's design fundamentally mixes
+    two whole shaders (Principled BSDF and Emission) via a Mix Shader, not
+    just a color, so it wires directly to Material Output and returns
+    nothing; create_material_pie_shell returns right after calling this.'''
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    # --- Two independent procedural masks, each contrast-boosted on its own ---
+
+    # Turbulent noise mask - Scale itself (not a W/4D dimension) drifts slowly
+    # over time, per the example, giving a slow "zooming" evolution rather
+    # than the pattern translating through space.
+    noise = nodes.new(type='ShaderNodeTexNoise')
+    noise.location = -900, 400
+    noise.noise_dimensions = '3D'
+    noise.noise_type = 'FBM'
+    noise.normalize = True
+    noise.inputs['Detail'].default_value = 5.0
+    noise.inputs['Roughness'].default_value = 0.7
+    noise.inputs['Lacunarity'].default_value = 2.0
+    noise.inputs['Distortion'].default_value = 2.4
+    _add_frame_driver(noise.inputs['Scale'], expression='frame/300 + 5')
+
+    noise_ramp = nodes.new(type='ShaderNodeValToRGB')
+    noise_ramp.location = -680, 400
+    noise_ramp.color_ramp.elements[0].position = 0.261
+    noise_ramp.color_ramp.elements[0].color = (0.036, 0.036, 0.036, 1.0)
+    noise_ramp.color_ramp.elements[1].position = 1.0
+    noise_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(noise.outputs['Factor'], noise_ramp.inputs['Fac'])
+
+    # Voronoi cell mask - F1 Distance is ~0 at each cell's own center, rising
+    # toward the boundary with its neighbours; the 3-stop ramp below maps
+    # that into dark cell centers / bright cell walls (cracked-plasma look -
+    # bright veins between darker plates), the opposite polarity of a
+    # granulation look but exactly how the example was tuned.
+    voronoi = nodes.new(type='ShaderNodeTexVoronoi')
+    voronoi.location = -900, 100
+    voronoi.voronoi_dimensions = '3D'
+    voronoi.feature = 'F1'
+    voronoi.distance = 'EUCLIDEAN'
+    voronoi.normalize = False
+    voronoi.inputs['Scale'].default_value = 3.0
+    voronoi.inputs['Detail'].default_value = 0.1
+    voronoi.inputs['Roughness'].default_value = 1.0
+    voronoi.inputs['Lacunarity'].default_value = 3.0
+    if 'Smoothness' in voronoi.inputs:  # only present for the SMOOTH_F1 feature; harmless no-op for F1
+        voronoi.inputs['Smoothness'].default_value = 1.0
+    if 'Exponent' in voronoi.inputs:  # only present for the MINKOWSKI distance metric; harmless no-op for EUCLIDEAN
+        voronoi.inputs['Exponent'].default_value = 0.5
+    voronoi.inputs['Randomness'].default_value = 0.596
+
+    voronoi_ramp = nodes.new(type='ShaderNodeValToRGB')
+    voronoi_ramp.location = -680, 120
+    voronoi_ramp.color_ramp.elements[0].position = 0.0
+    voronoi_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    el = voronoi_ramp.color_ramp.elements.new(0.639)
+    el.color = (0.527, 0.527, 0.527, 1.0)
+    voronoi_ramp.color_ramp.elements[2].position = 0.986
+    voronoi_ramp.color_ramp.elements[2].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(voronoi.outputs['Distance'], voronoi_ramp.inputs['Fac'])
+
+    # Combine the two masks (color burn - darkens/adds contrast where the
+    # voronoi mask is dark, rather than a plain average).
+    combined_mask = nodes.new(type='ShaderNodeMixRGB')
+    combined_mask.location = -380, 350
+    combined_mask.blend_type = 'BURN'
+    combined_mask.use_clamp = True
+    combined_mask.inputs['Fac'].default_value = 0.5
+    links.new(noise_ramp.outputs['Color'], combined_mask.inputs['Color1'])
+    links.new(voronoi_ramp.outputs['Color'], combined_mask.inputs['Color2'])
+
+    # --- Turn the combined grayscale mask into a Teff-colored brightness map ---
+    # The example fed this mask into a hardcoded dark-red -> red -> orange
+    # ColorRamp for its color, independent of any real star data. Swapped
+    # here for a neutral (grayscale) brightness curve at the same 3 stops,
+    # multiplied against the real Teff color instead - same dark-center/
+    # bright-edge contrast shape, but the hue now comes from teff_color_socket.
+    # Kept inside a moderate multiplier range (not pushed higher) per the
+    # AgX lesson from the previous iteration: Blender's default view
+    # transform desaturates anything pushed too far past scene-referred ~1-2
+    # back toward neutral grey/white, regardless of the underlying hue.
+    # Range kept tighter than the first attempt (0.3-1.2, not 0.15-1.6): a
+    # single, near-uniform per-frame Teff color multiplied by a mask that
+    # swings all the way from near-black to a blown-out-bright peak reads as
+    # black-and-white to the eye - very dark and very bright multiplications
+    # of *any* hue both look achromatic (near-zero light has no visible color,
+    # and overexposed/clipped light reads as white), so the actual colored
+    # band gets squeezed into a thin slice of the visible range. Staying
+    # inside a narrower band keeps most of the visible surface at a
+    # brightness where the Teff hue actually survives.
+    brightness_ramp = nodes.new(type='ShaderNodeValToRGB')
+    brightness_ramp.location = -100, -250
+    brightness_ramp.color_ramp.elements[0].position = 0.0
+    brightness_ramp.color_ramp.elements[0].color = (0.3, 0.3, 0.3, 1.0)
+    el = brightness_ramp.color_ramp.elements.new(0.148)
+    el.color = (0.65, 0.65, 0.65, 1.0)
+    brightness_ramp.color_ramp.elements[2].position = 0.839
+    brightness_ramp.color_ramp.elements[2].color = (1.2, 1.2, 1.2, 1.0)
+    links.new(combined_mask.outputs['Color'], brightness_ramp.inputs['Fac'])
+
+    teff_surface_color = nodes.new(type='ShaderNodeMixRGB')
+    teff_surface_color.location = 150, -180
+    teff_surface_color.blend_type = 'MULTIPLY'
+    teff_surface_color.inputs['Fac'].default_value = 1.0
+    links.new(teff_color_socket, teff_surface_color.inputs['Color1'])
+    links.new(brightness_ramp.outputs['Color'], teff_surface_color.inputs['Color2'])
+
+    # Saturation boost: a flat multiply against a near-uniform per-frame Teff
+    # color (unlike the random test-per-vertex color the example was designed
+    # against, which had built-in color variety of its own) still measured as
+    # quite low-saturation on average once rendered (~0.29 mean HSV
+    # saturation sampled across the isolated test render) - enough that Ben
+    # saw it as "only black and white". Push saturation up to compensate;
+    # hue/value untouched.
+    teff_saturated = nodes.new(type='ShaderNodeHueSaturation')
+    teff_saturated.location = 250, -180
+    teff_saturated.inputs['Saturation'].default_value = 2.0
+    links.new(teff_surface_color.outputs['Color'], teff_saturated.inputs['Color'])
+
+    # Emission strength also driven by the mask (brighter cell walls glow
+    # more). Multiplier brought down from the example's 4.2 to 1.8 - pushed
+    # this high, the brightest cell walls clip to pure white in the render
+    # regardless of the (now-saturated) input color, which was contributing
+    # to the "black and white" look as much as the dark end was.
+    emission_strength = nodes.new(type='ShaderNodeMath')
+    emission_strength.location = -100, 150
+    emission_strength.operation = 'MULTIPLY'
+    emission_strength.inputs[1].default_value = 1.8
+    links.new(combined_mask.outputs['Color'], emission_strength.inputs[0])
+
+    # --- Textured surface shader ---
+    principled = nodes.new(type='ShaderNodeBsdfPrincipled')
+    principled.location = 450, 550
+    principled.inputs['Roughness'].default_value = 0.5
+    links.new(teff_saturated.outputs['Color'], principled.inputs['Base Color'])
+    links.new(teff_saturated.outputs['Color'], principled.inputs['Emission Color'])
+    links.new(emission_strength.outputs['Value'], principled.inputs['Emission Strength'])
+
+    # --- Flat "ambient glow" shader, colored by Teff directly (unmodulated
+    # brightness-wise, but still saturation-boosted for the same reason as
+    # the textured layer above - blackbody-derived Teff colors are often
+    # fairly pale/near-white to begin with). Strength brought down from the
+    # example's 8.4 to 2.2 - at 8.4 this layer alone renders as blown-out
+    # white almost everywhere the Mix Shader factor favors it (i.e. most
+    # grazing/limb areas), which was a big part of why the star's rim read as
+    # colorless.
+    glow_saturated = nodes.new(type='ShaderNodeHueSaturation')
+    glow_saturated.location = 350, 100
+    glow_saturated.inputs['Saturation'].default_value = 2.0
+    links.new(teff_color_socket, glow_saturated.inputs['Color'])
+
+    glow_emission = nodes.new(type='ShaderNodeEmission')
+    glow_emission.location = 550, 100
+    glow_emission.inputs['Strength'].default_value = 2.2
+    links.new(glow_saturated.outputs['Color'], glow_emission.inputs['Color'])
+
+    # --- Fresnel-driven blend between the two: mostly the textured Principled
+    # surface face-on, more of the flat glow bleeding through at grazing
+    # angles/bright mask regions (limb-brightening effect). ---
+    facing = nodes.new(type='ShaderNodeLayerWeight')
+    facing.location = -100, 950
+    facing.inputs['Blend'].default_value = 0.5
+
+    facing_ramp = nodes.new(type='ShaderNodeValToRGB')
+    facing_ramp.location = 100, 980
+    facing_ramp.color_ramp.elements[0].position = 0.202
+    facing_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    el = facing_ramp.color_ramp.elements.new(0.5)
+    el.color = (0.234, 0.234, 0.234, 1.0)
+    facing_ramp.color_ramp.elements[2].position = 0.866
+    facing_ramp.color_ramp.elements[2].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(facing.outputs['Facing'], facing_ramp.inputs['Fac'])
+
+    blend_factor = nodes.new(type='ShaderNodeMixRGB')
+    blend_factor.location = 450, 960
+    blend_factor.blend_type = 'LINEAR_LIGHT'
+    blend_factor.use_clamp = True
+    blend_factor.inputs['Fac'].default_value = 0.6725
+    links.new(facing_ramp.outputs['Color'], blend_factor.inputs['Color1'])
+    links.new(combined_mask.outputs['Color'], blend_factor.inputs['Color2'])
+
+    mix_shader = nodes.new(type='ShaderNodeMixShader')
+    mix_shader.location = 900, 550
+    links.new(blend_factor.outputs['Color'], mix_shader.inputs[0])  # Factor
+    links.new(principled.outputs['BSDF'], mix_shader.inputs[1])
+    links.new(glow_emission.outputs['Emission'], mix_shader.inputs[2])
+
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+    node_output.location = 1150, 550
+    links.new(mix_shader.outputs['Shader'], node_output.inputs['Surface'])
+
+
+# ######################################################
+# ######################################################
+# ON-SCREEN DATA DISPLAY (3D viewport + render)
+# ######################################################
+# ######################################################
+
+# Object.binaryScale's registered default in __init__.py. The location/size
+# passed into create_frame_index_display are assumed calibrated for this scale;
+# drivers scale them proportionally from here.
+DEFAULT_BINARY_SCALE = 0.1
+
+# ######################################################
+# A small flat text object showing live, geometry-nodes-driven values (frame
+# number plus optionally more info lines below it), updating in both the
+# viewport and renders with no Python frame-change handler needed - same
+# "drive it from a node" philosophy as the rest of this addon. A Track To
+# constraint keeps it facing the camera.
+# ######################################################
+def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2.0, decimals=0,
+                                binary_scale_source_obj=None, extra_lines=None):
+    '''Creates a text object that always shows the current frame number (plus
+    optionally more info lines below it), and always faces camera_obj (or the
+    scene's active camera if none given). Returns the created object.
+
+    extra_lines: optional list of dicts, one per additional line of info shown
+    below the frame number, each sampled with the same frame-driven UV as the
+    frame number itself:
+      {"label": str, "texture_path": str, "texture_max_value": float,
+       "decimals": int (optional, default 2), "suffix": str (optional, default "")}
+
+    binary_scale_source_obj: if given (the shared "Binary" empty), the
+    display's position and text size get drivers reading its binaryScale
+    property, scaled proportionally from the location/size passed in here
+    (assumed calibrated for binaryScale == DEFAULT_BINARY_SCALE) - so the whole
+    display grows/shrinks and moves with the rest of the system instead of
+    staying fixed regardless of the "Scale Binary" setting.'''
+    extra_lines = extra_lines or []
+
+    mesh = bpy.data.meshes.new(name + "_mesh")
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.location = location
+
+    if binary_scale_source_obj is not None:
+        for axis in (0, 1, 2):
+            if location[axis] == 0:
+                continue
+            dr = obj.driver_add("location", axis).driver
+            var = dr.variables.new()
+            var.name = "scale"
+            var.targets[0].id_type = 'OBJECT'
+            var.targets[0].id = binary_scale_source_obj
+            var.targets[0].data_path = "binaryScale"
+            dr.expression = f"{location[axis] / DEFAULT_BINARY_SCALE} * scale"
+
+    node_group = bpy.data.node_groups.new(name=name + "_NodeGroup", type='GeometryNodeTree')
+    mod = obj.modifiers.new(name="mod_TextDisplay", type='NODES')
+    mod.node_group = node_group
+
+    if hasattr(node_group.interface, 'clear'):
+        node_group.interface.clear()
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    nodes = node_group.nodes
+    links = node_group.links
+
+    output_node = nodes.new('NodeGroupOutput')
+    output_node.location = (2000, 0)
+
+    # The current frame, straight from Blender - no manual driver needed for
+    # this bit (unlike the "#frame" driver used elsewhere in this file),
+    # Geometry Nodes has a dedicated node for it.
+    scene_time_node = nodes.new('GeometryNodeInputSceneTime')
+    scene_time_node.location = (-2000, 200)
+
+    # Frame-driven UV for sampling extra_lines' textures - same #frame-driver
+    # pattern as add_geo_nodes_profile, reused here since Scene Time only gives
+    # the raw frame number, not a ready-to-sample UV vector.
+    frame_input_vector_node = nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-2000, -200)
+    dr = frame_input_vector_node.driver_add("vector", 0).driver
+    var = dr.variables.new()
+    var.name = "frame"
+    var.targets[0].id_type = 'SCENE'
+    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
+    var.targets[0].data_path = 'frame_current'
+    dr.expression = 'frame'
+
+    scale_frame_vector_node = nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-1800, -200)
+    scale_frame_vector_node.inputs[3].default_value = 1. / 499  # matches add_geo_nodes_profile's default nr_of_files=498
+    links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+
+    y = 0
+    line_string_sockets = [
+        _build_info_line(node_group, scene_time_node.outputs['Frame'], "Frame: ", "", decimals, x=-1600, y=y)
+    ]
+
+    # Extra lines: each sampled from its own texture, same frame-driven UV
+    for line in extra_lines:
+        y -= 300
+        img = load_texture(line["texture_path"])
+        image_node = nodes.new("GeometryNodeInputImage")
+        image_node.location = (-1800, y)
+        image_node.image = img
+
+        texture_node = nodes.new("GeometryNodeImageTexture")
+        texture_node.location = (-1600, y)
+        links.new(scale_frame_vector_node.outputs[0], texture_node.inputs[1])
+        links.new(image_node.outputs[0], texture_node.inputs[0])
+
+        sep_node = nodes.new("ShaderNodeSeparateXYZ")
+        sep_node.location = (-1400, y)
+        links.new(texture_node.outputs[0], sep_node.inputs[0])
+
+        scale_math_node = nodes.new("ShaderNodeMath")
+        scale_math_node.operation = "MULTIPLY"
+        scale_math_node.location = (-1200, y)
+        scale_math_node.inputs[1].default_value = line["texture_max_value"]
+        links.new(sep_node.outputs[0], scale_math_node.inputs[0])
+
+        line_string_sockets.append(_build_info_line(
+            node_group, scale_math_node.outputs[0], line["label"], line.get("suffix", ""),
+            line.get("decimals", 2), x=-1000, y=y))
+
+    # Join every line together with a newline delimiter into one multi-line string
+    join_all_node = nodes.new("GeometryNodeStringJoin")
+    join_all_node.location = (-400, 0)
+    join_all_node.inputs['Delimiter'].default_value = "\n"
+    # Multi-input sockets insert each new link at the front, reversing order -
+    # connect in reverse so the result reads in the order lines were built.
+    for s in reversed(line_string_sockets):
+        links.new(s, join_all_node.inputs['Strings'])
+
+    string_to_curves_node = nodes.new('GeometryNodeStringToCurves')
+    string_to_curves_node.location = (-200, 0)
+    string_to_curves_node.inputs['Size'].default_value = size
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(string_to_curves_node.inputs['Size'], size / DEFAULT_BINARY_SCALE, binary_scale_source_obj)
+    try:
+        string_to_curves_node.inputs['Align X'].default_value = 'CENTER'
+        string_to_curves_node.inputs['Align Y'].default_value = 'MIDDLE'
+    except (KeyError, TypeError):
+        # Older/newer Blender may expose these as node properties instead of
+        # sockets - not essential, just cosmetic centering.
+        pass
+    links.new(join_all_node.outputs['String'], string_to_curves_node.inputs['String'])
+
+    realize_node = nodes.new('GeometryNodeRealizeInstances')
+    realize_node.location = (0, 0)
+    links.new(string_to_curves_node.outputs['Curve Instances'], realize_node.inputs['Geometry'])
+
+    fill_curve_node = nodes.new('GeometryNodeFillCurve')
+    fill_curve_node.location = (200, 0)
+    links.new(realize_node.outputs['Geometry'], fill_curve_node.inputs['Curve'])
+
+    set_material_node = nodes.new('GeometryNodeSetMaterial')
+    set_material_node.location = (400, 0)
+    set_material_node.inputs['Material'].default_value = create_text_display_material(name + "_mat")
+    links.new(fill_curve_node.outputs['Mesh'], set_material_node.inputs['Geometry'])
+    links.new(set_material_node.outputs['Geometry'], output_node.inputs[0])
+
+    # Always face the camera: geometry nodes handles WHAT is shown (the text),
+    # a constraint handles the ORIENTATION - simpler than computing a look-at
+    # rotation by hand in nodes.
+    cam = camera_obj or bpy.context.scene.camera
+    if cam:
+        track = obj.constraints.new(type='TRACK_TO')
+        track.target = cam
+        track.track_axis = 'TRACK_Z'
+        track.up_axis = 'UP_Y'
+
+    return obj
+
+def _build_info_line(node_group, value_socket, label, suffix, decimals, x, y):
+    '''Builds "label + formatted_value + suffix" as a single joined string for
+    one line of create_frame_index_display, returning the resulting String
+    output socket. value_socket must be a VALUE (float) type node output.'''
+    nodes = node_group.nodes
+    links = node_group.links
+
+    value_to_string_node = nodes.new('FunctionNodeValueToString')
+    value_to_string_node.location = (x, y)
+    value_to_string_node.inputs['Decimals'].default_value = decimals
+    links.new(value_socket, value_to_string_node.inputs['Value'])
+
+    label_node = nodes.new('FunctionNodeInputString')
+    label_node.location = (x, y - 60)
+    label_node.string = label
+
+    suffix_node = nodes.new('FunctionNodeInputString')
+    suffix_node.location = (x, y - 120)
+    suffix_node.string = suffix
+
+    join_node = nodes.new('GeometryNodeStringJoin')
+    join_node.location = (x + 200, y)
+    join_node.inputs['Delimiter'].default_value = ""
+    # Multi-input sockets insert each new link at the front, reversing order -
+    # connect in reverse (suffix, value, label) so the result reads label+value+suffix.
+    links.new(suffix_node.outputs['String'], join_node.inputs['Strings'])
+    links.new(value_to_string_node.outputs['String'], join_node.inputs['Strings'])
+    links.new(label_node.outputs['String'], join_node.inputs['Strings'])
+
+    return join_node.outputs['String']
+
+def create_text_display_material(name):
+    '''Simple white emission material so the text reads clearly regardless of
+    scene lighting - matches the unlit-emission look already used for the
+    star/Roche-lobe shells.'''
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+
+    node_emission = nodes.new(type='ShaderNodeEmission')
+    node_emission.inputs['Color'].default_value = (1.0, 1.0, 1.0, 1.0)
+    node_emission.inputs['Strength'].default_value = 1.0
+
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+
+    mat.node_tree.links.new(node_emission.outputs[0], node_output.inputs[0])
+    return mat
 
 
 # ######################################################
@@ -379,12 +2234,29 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
 # Loading a texture into an image
 # ######################################################
 def load_texture(texture_path):
-    '''Loads a texture into an image'''
-    
+    '''Loads a texture into an image. If an image datablock with this exact
+    path is already loaded in the current .blend file, FORCES A RELOAD from
+    disk rather than silently reusing whatever pixel data it already has in
+    memory - this matters a lot for a long-lived/reused .blend file (as
+    opposed to a fresh session): during active development the underlying
+    baked file on disk gets regenerated repeatedly (different resolution,
+    different physics fixes, etc.) while keeping the SAME filename, and
+    without this reload Blender would keep serving up whatever STALE pixel
+    data it happened to cache the first time that path was ever loaded in
+    this particular .blend file - producing exactly the kind of
+    "geometry looks corrupted, but only in this old file, never in a fresh
+    one" symptom that cost a lot of back-and-forth to track down (Ben's
+    "example_style_outside sphere_of_star.blend" template, reused across
+    many sessions spanning multiple Roche-lobe-potential-surface baking
+    iterations - the zigzag/tangled Roche-lobe artifact was months-old,
+    pre-fix R1/n_theta=24-era pixel data being fed into the CURRENT,
+    correct geometry-nodes driver formulas).'''
+
     if texture_path:
         if texture_path in bpy.data.images:
             img = bpy.data.images[texture_path]
-            print("✓ Image loaded ", img)
+            img.reload()
+            print("✓ Image reloaded (was already cached in this .blend) ", img)
         else:
             try:
                 img = bpy.data.images.load(texture_path)
