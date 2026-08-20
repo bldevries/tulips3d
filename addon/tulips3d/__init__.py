@@ -191,7 +191,7 @@ class tulips3d_create_binary(bpy.types.Operator):
         material_name = ob_star1.name+"_Teff_mat"
         ob_star1.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, add_surface_detail=True, \
-                emission_strength_source_obj=empty))
+                emission_strength_source_obj=empty, time_index_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 1 - physically-shaped equipotential surface (see
@@ -296,7 +296,7 @@ class tulips3d_create_binary(bpy.types.Operator):
         ob_star2.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, \
                 color_attr_name=Teff_attr_name, add_surface_detail=True, \
-                emission_strength_source_obj=empty))
+                emission_strength_source_obj=empty, time_index_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 2 - see the star 1 section above for the full
@@ -755,7 +755,8 @@ class tulips3d_create_binary(bpy.types.Operator):
 
         text_display = generate_nodes.create_frame_index_display(
             empty.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 3),
-            binary_scale_source_obj=empty, extra_lines=extra_lines)
+            binary_scale_source_obj=empty, extra_lines=extra_lines,
+            nr_of_files=d1.get(key.t_resolution, 498))
         text_display.parent = empty
 
         return {'FINISHED'}
@@ -812,12 +813,31 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
             text_path = os.path.join(directory, text_dir)
             
             data_t = d[key.dir_structure][key.data_t_filename_and_max]
-            rmax_units_label = "Rmax" #"Rmax"
-            Rmax_exr_filename = data_t[rmax_units_label]["filename"]
-            Rmax_exr_max_val = data_t[rmax_units_label]["max_value"]
+            # "Rmax_Rsun" (physical radius) is the PRIMARY/default whole-
+            # object-size texture - matches the binary code path
+            # (tulips3d_create_binary), which always uses "Rmax_Rsun" for
+            # its own stars' sizing, so a star shown as a single-star pie
+            # is on the same physical scale as the same star shown in the
+            # binary visualization. "Rmax" (the mass-coordinate max) is the
+            # ALTERNATE texture the sidebar toggle can switch to instead -
+            # Ben: "the data_5.0_Rmax.exr texture contains the radius in
+            # units of mass. That is a typical way to look at stars and how
+            # they evolve over time... make the toggle change these
+            # textures... only available for the star pies... leave the
+            # binary visualisation untouched."
+            Rmax_exr_filename = data_t["Rmax_Rsun"]["filename"]
+            Rmax_exr_max_val = data_t["Rmax_Rsun"]["max_value"]
             Rmax_exr_path = os.path.join(text_path, Rmax_exr_filename)
             print(os.path.isfile(Rmax_exr_path), Rmax_exr_path)
-            
+
+            Rmax_mass_exr_path, Rmax_mass_exr_max_val = None, None
+            if "Rmax" in data_t:
+                Rmax_mass_exr_path = os.path.join(text_path, data_t["Rmax"]["filename"])
+                Rmax_mass_exr_max_val = data_t["Rmax"]["max_value"]
+            else:
+                print("Warning: 'Rmax' (mass-coordinate) not found in prepped data - "
+                      "the Rsun/Mass radial-scale toggle will have no effect (Rsun only).")
+
             Teff_exr_filename = data_t["colored_logTeff"]["filename"]
             Teff_exr_path = os.path.join(text_path, Teff_exr_filename)
             print(os.path.isfile(Teff_exr_path), Teff_exr_path)
@@ -833,22 +853,33 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
                     texture_max_value=Rmax_exr_max_val, \
                     teff_texture_path=Teff_exr_path,\
                     star_radius_attr_name=star_radius_attr_name, \
-                    Teff_attr_name=Teff_attr_name)
+                    Teff_attr_name=Teff_attr_name, \
+                    nr_of_files=d.get(key.t_resolution, 498), \
+                    binary_scale_source_obj=ob, \
+                    alt_radius_texture_path=Rmax_mass_exr_path, \
+                    alt_radius_texture_max_value=Rmax_mass_exr_max_val, \
+                    radial_scale_mode_source_obj=ob, \
+                    profile_color_texture_path=profile_path)
                 material_name = ob.name+"_"+sub_ob.name+"_mat"
                 sub_ob.data.materials.append(
-                    generate_nodes.create_material_profile(material_name, \
-                        data_texture_path=profile_path))
+                    generate_nodes.create_material_profile(material_name))
             elif sub_ob["pie_type"] == "outer_sph":
                 generate_nodes.add_geo_nodes_profile(sub_ob, \
                     radius_texture_path=Rmax_exr_path, \
                     texture_max_value=Rmax_exr_max_val, \
                     teff_texture_path=Teff_exr_path,\
                     star_radius_attr_name=star_radius_attr_name, \
-                    Teff_attr_name=Teff_attr_name)
+                    Teff_attr_name=Teff_attr_name, \
+                    nr_of_files=d.get(key.t_resolution, 498), \
+                    binary_scale_source_obj=ob, \
+                    alt_radius_texture_path=Rmax_mass_exr_path, \
+                    alt_radius_texture_max_value=Rmax_mass_exr_max_val, \
+                    radial_scale_mode_source_obj=ob)
                 material_name = ob.name+"_"+sub_ob.name+"_Teff_mat"
                 sub_ob.data.materials.append(
                     generate_nodes.create_material_pie_shell(material_name, \
-                        color_attr_name=Teff_attr_name, add_surface_detail=True))
+                        color_attr_name=Teff_attr_name, add_surface_detail=True, \
+                        time_index_source_obj=ob))
 
         # Frame-number + age readout, floating above the star, always facing camera
         extra_lines = []
@@ -865,7 +896,8 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
 
         text_display = generate_nodes.create_frame_index_display(
             ob.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 1.5),
-            extra_lines=extra_lines)
+            extra_lines=extra_lines, binary_scale_source_obj=ob,
+            nr_of_files=d.get(key.t_resolution, 498))
         text_display.parent = ob
 
         return {'FINISHED'}
@@ -943,14 +975,11 @@ def update_profile(scene, context):
         if ob["pie_type"] == "pie":
             print("Updating", ob.name)
 
-            mat = ob.material_slots[0].material
-            print("Mat name", mat.name)
-            # if material_name in mat.name:
-                # print("Mat naming: ", material_name, mat.name)
-            print(mat)
-            
+            # The image being swapped now lives in ob's OWN geometry-nodes
+            # modifier (the "Profile Color Image" node), not in the material -
+            # see create_material_profile's docstring for why.
             profile_path2 = get_profile_texture_path(ob.parent, directory, selected_profile)
-            print("Update succes: ", generate_nodes.update_material_profile(mat, profile_path2))
+            print("Update succes: ", generate_nodes.update_geo_nodes_profile_color(ob, profile_path2))
 
 
 # ######################################################
@@ -1079,14 +1108,44 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                     col.label(text = f"  Original: {original}")
                     col.label(text = f"  Sampling: {time_scale_type}")
 
+                    # Radial scale currently in effect for this object - Ben:
+                    # "for both the binary and profile objects also include
+                    # the radial scale (Rsun or Mass) that is used for the
+                    # object." Binary star_sph/rochelobe_sph objects have no
+                    # mass<->Rsun toggle at all (always physical Rsun); the
+                    # single-star pie/outer_sph objects read their own
+                    # shared "empty" parent's useRsunRadialCoordinate.
+                    if context.object['pie_type'] in ("star_sph", "rochelobe_sph"):
+                        radial_scale_label = "Rsun"
+                    elif context.object['pie_type'] in ("pie", "outer_sph") and context.object.parent is not None:
+                        radial_scale_label = "Rsun" if context.object.parent.useRsunRadialCoordinate else "Mass"
+                    else:
+                        radial_scale_label = None
+                    if radial_scale_label is not None:
+                        col.label(text = f"  Radial scale: {radial_scale_label}")
+
                 if context.object['pie_type'] == "pie":
                     col.separator(factor=1.0, type='LINE')
                     col.label(text = "MESA Profile: ")
                     col.prop(ob, "mesaProfileEnum")
-
-                    # col.separator(factor=1.0, type='LINE')
-                    # col.label(text = "MESA time index: ")
-                    # col.prop(ob, "mesaProfileTime")
+                    if context.object.parent is not None:
+                        col.prop(context.object.parent, "useRsunRadialCoordinate")
+                        # Same shared Object.binaryScale property/driver the
+                        # binary system uses (see add_geo_nodes_profile's
+                        # binary_scale_source_obj) - reused here rather than
+                        # a new property, so a star shown as a single-star
+                        # pie is on the SAME physical Rsun-per-Blender-unit
+                        # scale as the same star shown in the binary
+                        # visualization. "Scale Binary" would be a confusing
+                        # label outside a binary context, so overridden here.
+                        col.prop(context.object.parent, "binaryScale", text="Scale Star")
+                        # Every node previously driven directly by the scene
+                        # frame now reads this instead (Ben: "instead link
+                        # to an input in the sidebar... the user can
+                        # animate the Time index in the sidebar with
+                        # keyframes") - keyframe it here like any other
+                        # property for full control over playback.
+                        col.prop(context.object.parent, "timeIndex")
                 
                 if context.object['pie_type'] == "master":
                     col.separator(factor=1.0, type='LINE')
@@ -1120,6 +1179,12 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Binary System")
                 col.prop(binary_empty, "binaryScale")
+                # Every node previously driven directly by the scene frame
+                # (both stars' whole node graphs, Roche lobes, labels,
+                # markers, potential surface, mass-transfer stream, frame
+                # display) now reads this instead - keyframe it here for
+                # full control over playback, independent of the scene frame.
+                col.prop(binary_empty, "timeIndex")
 
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Roche Lobes")
@@ -1159,6 +1224,27 @@ def register():
         default = 0,\
         items=get_prof_enum,\
         update=update_profile)#mesaDataProfEnum_update)
+
+    # Lives on the single-star pie's own shared "empty" parent (both the
+    # "pie" and "outer_sph" sub-objects are its children - see
+    # make_star_pie/tulips3d_create_star_profile_pie). No update= callback
+    # needed: generate_nodes.add_geo_nodes_profile puts a driver directly
+    # on each sub-object's own GeometryNodeSwitch (built separately per
+    # object, but reading this same property) selecting whether the WHOLE
+    # OBJECT's size is driven by the "Rmax_Rsun" (physical radius) or
+    # "Rmax" (mass-coordinate) baked texture, so Blender's dependency graph
+    # propagates a change to both sub-objects automatically. Ben: "the
+    # data_5.0_Rmax.exr texture contains the radius in units of mass. That
+    # is a typical way to look at stars and how they evolve over time...
+    # make the toggle change these textures... only available for the star
+    # pies... leave the binary visualisation untouched." Default False
+    # (mass coordinate) matches this addon's original, pre-existing
+    # single-star pie behavior (before Rmax_Rsun was ever wired in at all).
+    bpy.types.Object.useRsunRadialCoordinate = bpy.props.BoolProperty(
+        name="Rsun Radial Coordinate",
+        description="Scale the whole profile pie by its physical radius (Rmax_Rsun) instead of the mass-coordinate max (Rmax)",
+        default=False,
+    )
 
     # Lives on the shared "Binary" empty. No update= callback needed:
     # generate_nodes.add_visibility_toggle_driver puts a driver directly on
@@ -1310,10 +1396,30 @@ def register():
         max=100.0,
     )
 
+    # Lives on the shared "Binary" empty (for the binary) or the star-pie's
+    # own root empty (for a single-star pie) - same shared-owner pattern as
+    # binaryScale. Every node that used to be driven directly by the scene's
+    # own frame number (Ben: "all nodes that are now directly driven by
+    # frame number, instead link to an input in the sidebar") now reads this
+    # property instead, via generate_nodes._add_time_index_driver - so the
+    # user can keyframe THIS property (e.g. right-click -> Insert Keyframe,
+    # or drag it while recording) for full control over playback speed/
+    # easing/direction/holds, independent of the scene frame. 0 = the
+    # first baked timestep, matching what the old mechanism's frame 1 meant.
+    # No update= callback needed, same dependency-graph propagation
+    # reasoning as binaryScale.
+    bpy.types.Object.timeIndex = bpy.props.FloatProperty(
+        name="Time Index",
+        description="Which baked MESA timestep is displayed (0 = first). Animate this with keyframes instead of the scene frame for full control over playback",
+        default=0.0,
+    )
+
 def unregister():
     # Remove the properties first
     if hasattr(bpy.types.Scene, "Tulips3DSettingsUI"):
         del bpy.types.Scene.Tulips3DSettingsUI
+    if hasattr(bpy.types.Object, "useRsunRadialCoordinate"):
+        del bpy.types.Object.useRsunRadialCoordinate
     if hasattr(bpy.types.Object, "showPotentialGrid"):
         del bpy.types.Object.showPotentialGrid
     if hasattr(bpy.types.Object, "showEquipotentialLines"):
@@ -1338,6 +1444,8 @@ def unregister():
         del bpy.types.Object.showStarLabels
     if hasattr(bpy.types.Object, "starLabelScale"):
         del bpy.types.Object.starLabelScale
+    if hasattr(bpy.types.Object, "timeIndex"):
+        del bpy.types.Object.timeIndex
 
     for cls in reversed(classes):
         try:

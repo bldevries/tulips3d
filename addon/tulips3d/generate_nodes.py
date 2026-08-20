@@ -89,7 +89,10 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
                     binary_scale_source_obj=None,\
                     base_mesh_radius=1.0,\
                     shape_texture_path=None, shape_texture_max_value=None,\
-                    shape_n_theta=24, shape_n_phi=24, shape_n_tube_sides=8\
+                    shape_n_theta=24, shape_n_phi=24, shape_n_tube_sides=8,\
+                    alt_radius_texture_path=None, alt_radius_texture_max_value=None,\
+                    radial_scale_mode_source_obj=None,\
+                    profile_color_texture_path=None, profile_color_attr_name="ProfileColorAttribute"\
                     ):
     ''' Creates geometry nodes to scale the star and to save the Teff and the star radius
     as attributes to use in the shader nodes.
@@ -140,11 +143,51 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     absolute operation (like Translation, unlike Scale), it does not get
     base_mesh_radius "for free" either - it is folded in explicitly here, the
     same reasoning as the distance/Translation case above. shape_ribbon_height
-    is the ribbon's Z half-height as a fraction of base_mesh_radius.'''
+    is the ribbon's Z half-height as a fraction of base_mesh_radius.
+
+    alt_radius_texture_path/alt_radius_texture_max_value (single-star pies
+    only, not the binary - Ben: "make this toggle functionality only
+    available for the star pies for now and leave the binary visualisation
+    untouched"): an alternate whole-object-size texture (the "Rmax" -
+    mass-coordinate - scalar, as opposed to radius_texture_path's own
+    "Rmax_Rsun" physical radius) - "that is a typical way to look at stars
+    and how they evolve over time." When given, builds a SECOND, parallel
+    Image-node -> Separate XYZ -> (multiply by ITS OWN max_value) chain
+    alongside the primary one, then a GeometryNodeSwitch (driven by
+    radial_scale_mode_source_obj.useRsunRadialCoordinate, a plain bool -
+    True picks the primary/Rsun chain, False picks this alt/Mass chain)
+    selects which one actually reaches the Transform node's Scale socket -
+    each chain keeps its OWN correctly-matched max_value multiply constant,
+    so switching textures also switches to the right physical scale factor
+    for whichever one is active. Ignored (no switch built at all) when not
+    given, e.g. for the binary's own star_sph/rochelobe_sph calls - those
+    keep exactly their original single-texture behavior.
+
+    profile_color_texture_path (single-star "pie" objects only, via
+    create_material_profile's replacement - see its own docstring): the
+    per-radius MESA-profile color data (chem/logT/etc) used to be sampled
+    directly in the material's own shader network, relying on Blender's
+    native image-SEQUENCE auto-stepping (tied to scene.frame_current, with
+    no drivable "which frame" field at all - confirmed empirically). Moved
+    here instead, since GeometryNodeImageTexture's 'Frame' INPUT SOCKET *is*
+    drivable (already used this way for the Roche-lobe/potential/ring shape
+    textures above): each vertex's (radius_fraction, theta_fraction) - the
+    same Z/R->arccos->/pi convention the old shader network used - samples
+    this frame-driven image, and the result is stored as a
+    profile_color_attr_name FLOAT_COLOR attribute the material just reads
+    back via a plain Attribute node. radius_fraction reuses length_node/
+    stat_node's Max output already computed below for StarRadiusAttribute,
+    so it is scale-invariant (both numerator and denominator grow/shrink
+    together as the star animates) and always matches StarRadiusAttribute
+    exactly - no separate re-derivation needed.'''
 
     img_R = load_texture(radius_texture_path) if radius_texture_path else None
+    img_alt_R = load_texture(alt_radius_texture_path) if alt_radius_texture_path else None
     img_Teff = load_texture(teff_texture_path)
     img_dist = load_texture(distance_texture_path) if distance_texture_path else None
+    img_profile_color = load_texture(profile_color_texture_path) if profile_color_texture_path else None
+    if img_profile_color is not None:
+        img_profile_color.source = 'SEQUENCE'
 
     # === CREATE NODE GROUP & MODIFIER ===
     node_group_name = "NodeGroup"
@@ -210,13 +253,8 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     # smoothly-varying data.
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1200, 0)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver #bpy.data.node_groups['NodeGroup.038'].nodes['Vector']
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation="SCALE"
@@ -244,6 +282,47 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
 
         if binary_scale_source_obj is not None:
             add_binary_scale_driver(scale_radius_math_node.inputs[1], texture_max_value, binary_scale_source_obj)
+
+        # Mass<->Rsun whole-object-size toggle (single-star pies only - see
+        # docstring): a second, parallel chain sampling the alternate
+        # ("Mass"/"Rmax") texture, each chain keeping its own correctly-
+        # matched max_value constant, switched by a GeometryNodeSwitch
+        # rather than mutating one shared Image node's .image datablock -
+        # driver-based, so both the "pie" and "outer_sph" objects (each
+        # built by a separate call to this function) stay in sync from one
+        # shared property with no Python update-callback needed.
+        radius_scale_output = scale_radius_math_node
+        if alt_radius_texture_path:
+            alt_radius_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+            alt_radius_texture_node.location = (-700, -200)
+            alt_image_node = node_group.nodes.new("GeometryNodeInputImage")
+            alt_image_node.location = (-1000, -200)
+            alt_image_node.image = img_alt_R
+
+            alt_sep_radius_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
+            alt_sep_radius_text_node.location = (-400, -200)
+
+            alt_scale_radius_math_node = node_group.nodes.new("ShaderNodeMath")
+            alt_scale_radius_math_node.location = (-200, -200)
+            alt_scale_radius_math_node.operation = "MULTIPLY"
+            alt_scale_radius_math_node.inputs[1].default_value = alt_radius_texture_max_value*scale_radius
+            if binary_scale_source_obj is not None:
+                add_binary_scale_driver(alt_scale_radius_math_node.inputs[1], alt_radius_texture_max_value, binary_scale_source_obj)
+
+            radius_switch_node = node_group.nodes.new("GeometryNodeSwitch")
+            radius_switch_node.input_type = 'FLOAT'
+            radius_switch_node.location = (50, -300)
+            # False -> Mass (alt) chain, True -> Rsun (primary) chain -
+            # matches Object.useRsunRadialCoordinate's own True=Rsun sense.
+            if radial_scale_mode_source_obj is not None:
+                dr = radius_switch_node.inputs['Switch'].driver_add("default_value").driver
+                var = dr.variables.new()
+                var.name = "mode"
+                var.targets[0].id_type = 'OBJECT'
+                var.targets[0].id = radial_scale_mode_source_obj
+                var.targets[0].data_path = "useRsunRadialCoordinate"
+                dr.expression = "mode"
+            radius_scale_output = radius_switch_node
 
         combine_radius_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
         combine_radius_text_node.location = (0,-400)
@@ -412,7 +491,8 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         # Frame is a direct 0-based index into the baked sequence (verified
         # empirically against known per-frame values) - Blender's own
         # scene frame_current is 1-based, hence -1.
-        _add_frame_driver(shape_tex_node.inputs['Frame'], expression='frame - 1')
+        if binary_scale_source_obj is not None:
+            _add_time_index_driver(shape_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj, expression='time_index')
 
         # IMPORTANT: connecting the Color output straight into a Float input
         # (as happens implicitly if you skip this) applies a Rec.709
@@ -600,9 +680,18 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         link_image_RscaleText = links.new(image_node.outputs[0], radius_texture_node.inputs[0])
         link_RscaleText_sepXYZ = links.new(radius_texture_node.outputs[0], sep_radius_text_node.inputs[0])
         link_sepXYZ_scaleR = links.new(sep_radius_text_node.outputs[0], scale_radius_math_node.inputs[0])
-        link_scaleR_combX = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[0])
-        link_scaleR_combY = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[1])
-        link_scaleR_combZ = links.new(scale_radius_math_node.outputs[0], combine_radius_text_node.inputs[2])
+
+        if alt_radius_texture_path:
+            links.new(scale_frame_vector_node.outputs[0], alt_radius_texture_node.inputs[1])
+            links.new(alt_image_node.outputs[0], alt_radius_texture_node.inputs[0])
+            links.new(alt_radius_texture_node.outputs[0], alt_sep_radius_text_node.inputs[0])
+            links.new(alt_sep_radius_text_node.outputs[0], alt_scale_radius_math_node.inputs[0])
+            links.new(scale_radius_math_node.outputs[0], radius_switch_node.inputs['True'])
+            links.new(alt_scale_radius_math_node.outputs[0], radius_switch_node.inputs['False'])
+
+        link_scaleR_combX = links.new(radius_scale_output.outputs[0], combine_radius_text_node.inputs[0])
+        link_scaleR_combY = links.new(radius_scale_output.outputs[0], combine_radius_text_node.inputs[1])
+        link_scaleR_combZ = links.new(radius_scale_output.outputs[0], combine_radius_text_node.inputs[2])
         # Name-based lookup (not a hardcoded index): Blender changed this node's socket
         # layout between versions (4.5 has no separate "Mode" socket, 5.2 does), which
         # shifts what a hardcoded index lands on. See tulips3d-geonodes-scale-socket memory.
@@ -712,6 +801,57 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     store_Teff_node.domain = 'POINT'
     store_Teff_node.inputs[2].default_value = Teff_attr_name
 
+    # Profile-color baking (see docstring) - only built when
+    # profile_color_texture_path is given (single-star "pie" objects, from
+    # create_material_profile's replacement).
+    if img_profile_color is not None:
+        profile_sep_pos = node_group.nodes.new('ShaderNodeSeparateXYZ')
+        profile_sep_pos.location = (0, -900)
+
+        profile_z_div_r = node_group.nodes.new('ShaderNodeMath')
+        profile_z_div_r.operation = 'DIVIDE'
+        profile_z_div_r.location = (200, -900)
+
+        profile_acos = node_group.nodes.new('ShaderNodeMath')
+        profile_acos.operation = 'ARCCOSINE'
+        profile_acos.location = (400, -900)
+
+        profile_theta_frac = node_group.nodes.new('ShaderNodeMath')
+        profile_theta_frac.operation = 'DIVIDE'
+        profile_theta_frac.inputs[1].default_value = math.pi
+        profile_theta_frac.location = (600, -900)
+
+        # radius fraction: this vertex's current (post-Transform) distance
+        # from center, divided by the star's current (post-Transform) outer
+        # radius (stat_node's own Max output, already computed above for
+        # StarRadiusAttribute) - see docstring for why this is scale-invariant.
+        profile_radius_frac = node_group.nodes.new('ShaderNodeMath')
+        profile_radius_frac.operation = 'DIVIDE'
+        profile_radius_frac.location = (200, -750)
+
+        profile_uv = node_group.nodes.new('ShaderNodeCombineXYZ')
+        profile_uv.location = (800, -800)
+
+        profile_image_input = node_group.nodes.new('GeometryNodeInputImage')
+        profile_image_input.name = "Profile Color Image"
+        profile_image_input.image = img_profile_color
+        profile_image_input.location = (800, -1000)
+
+        profile_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+        profile_tex_node.location = (1000, -900)
+        # CLIP (not the default REPEAT) matches the old shader network's own
+        # ShaderNodeTexImage.extension='CLIP' setting exactly.
+        profile_tex_node.extension = 'CLIP'
+        profile_tex_node.interpolation = 'Linear'
+        if binary_scale_source_obj is not None:
+            _add_time_index_driver(profile_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj, expression='time_index')
+
+        store_profile_color_node = node_group.nodes.new('GeometryNodeStoreNamedAttribute')
+        store_profile_color_node.location = (1200, -900)
+        store_profile_color_node.data_type = 'FLOAT_COLOR'
+        store_profile_color_node.domain = 'POINT'
+        store_profile_color_node.inputs[2].default_value = profile_color_attr_name
+
     # LINK THE NODES
     if shape_texture_path:
         link_in_transform = links.new(shape_set_position.outputs[0], scale_transform_node.inputs[0])
@@ -722,16 +862,37 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
 
     link_storeR_storeTeff = links.new(store_node.outputs[0], store_Teff_node.inputs[0])
 
-    link_store_out = links.new(store_Teff_node.outputs[0], output_node.inputs[0])
-
-    link_input_stat = links.new(scale_transform_node.outputs[0], stat_node.inputs[0])
-    
     # The math node is a bit tricky in its output sockets
     if length_node.outputs[0].type == "VALUE": i = 0
     else: i = 1
     link_pos_length = links.new(pos_node.outputs[0], length_node.inputs[0])
     link_length_stat = links.new(length_node.outputs[i], stat_node.inputs[2])
-    
+
+    if img_profile_color is not None:
+        links.new(pos_node.outputs[0], profile_sep_pos.inputs[0])
+        links.new(profile_sep_pos.outputs[2], profile_z_div_r.inputs[0])
+        links.new(length_node.outputs[i], profile_z_div_r.inputs[1])
+        links.new(profile_z_div_r.outputs[0], profile_acos.inputs[0])
+        links.new(profile_acos.outputs[0], profile_theta_frac.inputs[0])
+
+        links.new(length_node.outputs[i], profile_radius_frac.inputs[0])
+        links.new(stat_node.outputs[4], profile_radius_frac.inputs[1])
+
+        links.new(profile_radius_frac.outputs[0], profile_uv.inputs[0])
+        links.new(profile_theta_frac.outputs[0], profile_uv.inputs[1])
+
+        links.new(profile_image_input.outputs[0], profile_tex_node.inputs['Image'])
+        links.new(profile_uv.outputs[0], profile_tex_node.inputs['Vector'])
+
+        links.new(store_Teff_node.outputs[0], store_profile_color_node.inputs[0])
+        links.new(profile_tex_node.outputs['Color'], store_profile_color_node.inputs[3])
+
+        link_store_out = links.new(store_profile_color_node.outputs[0], output_node.inputs[0])
+    else:
+        link_store_out = links.new(store_Teff_node.outputs[0], output_node.inputs[0])
+
+    link_input_stat = links.new(scale_transform_node.outputs[0], stat_node.inputs[0])
+
     link_stat_store = links.new(stat_node.outputs[4], store_node.inputs[3])
     link_Teff_storeTeff = links.new(Teff_texture_node.outputs[0], store_Teff_node.inputs[3])
 
@@ -850,13 +1011,8 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
     # history of why this precise form matters).
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1200, 400)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -959,7 +1115,8 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
     # phi=0/2pi seam).
     shape_tex_node.extension = 'EXTEND'
     shape_tex_node.interpolation = 'Linear'
-    _add_frame_driver(shape_tex_node.inputs['Frame'], expression='frame - 1')
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(shape_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj, expression='time_index')
 
     # Same luminance-conversion gotcha as add_geo_nodes_profile - must
     # explicitly separate the channel, not link Color straight into a Float.
@@ -1164,15 +1321,10 @@ def add_geo_nodes_l1_marker(obj, distance_texture_path, distance_texture_max_val
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1200, 0)
     # FunctionNodeInputVector stores its value in "vector", not
-    # "default_value" - can't use _add_frame_driver (which drives
-    # "default_value"), matches the driver setup in add_geo_nodes_profile.
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    # "default_value" - _add_time_index_driver takes the data_path
+    # explicitly so it covers both cases.
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -1347,13 +1499,8 @@ def add_geo_nodes_mass_transfer_stream(obj, \
     # below (same convention as add_geo_nodes_profile/add_geo_nodes_l1_marker).
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1400, -200)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -1690,7 +1837,8 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
     height_tex_node.location = (0, -500)
     height_tex_node.extension = 'EXTEND'
     height_tex_node.interpolation = 'Linear'
-    _add_frame_driver(height_tex_node.inputs['Frame'], expression='frame - 1')
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(height_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj, expression='time_index')
 
     height_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
     height_sep_color.location = (200, -500)
@@ -1734,13 +1882,8 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
     # to preserve). ---
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1400, -900)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -1937,13 +2080,8 @@ def add_geo_nodes_z_lift(obj, height_texture_path, height_texture_max_value, \
 
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1000, -400)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -2102,7 +2240,8 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
     ring_tex_node.location = (-800, -500)
     ring_tex_node.extension = 'EXTEND'
     ring_tex_node.interpolation = 'Linear'
-    _add_frame_driver(ring_tex_node.inputs['Frame'], expression='frame - 1')
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(ring_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj, expression='time_index')
 
     ring_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
     ring_sep_color.location = (-600, -500)
@@ -2121,13 +2260,8 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
     # and CM-recentering reasoning as add_geo_nodes_potential_surface ---
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1600, -900)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
@@ -2348,14 +2482,24 @@ def create_material_wireframe(name, color=(0.3, 0.7, 1.0, 1.0), strength=2.0):
 # ######################################################
 # Materials/Shader to add profiles to the sides of pies
 # ######################################################
-def create_material_profile(name, data_texture_path, nr_of_files=498):
-    '''Creates a material with shader nodes to color the pie sides. Works
-    for the regular data_t_r profile labels (like en, logT, etc)'''
+def create_material_profile(name, profile_color_attr_name="ProfileColorAttribute"):
+    '''Creates a material that colors the pie sides from a pre-baked
+    per-vertex color attribute. Works for the regular data_t_r profile
+    labels (like en, logT, etc) as well as the chemical profiles.
 
-    img = load_texture(data_texture_path)
-    img.source = 'SEQUENCE'
-    # img.auto_refresh = True
-
+    The actual per-radius image sampling (previously done here directly, via
+    a ShaderNodeTexImage relying on Blender's native image-SEQUENCE auto-
+    stepping tied to scene.frame_current) now happens in geometry nodes
+    instead (see add_geo_nodes_profile's profile_color_texture_path/
+    profile_color_attr_name) - ImageUser.frame_current has no drivable
+    "which frame" field at all (confirmed empirically: a driver on it is
+    simply never evaluated for a material node), so it could not be made to
+    follow the new Object.timeIndex property the way every other frame-
+    driven node in this addon now does (Ben: "all nodes that are now
+    directly driven by frame number, instead link to an input in the
+    sidebar"). GeometryNodeImageTexture's own 'Frame' input socket *is*
+    drivable, so the sampling moved there; this material just reads back
+    the result.'''
     mat = bpy.data.materials.new(name)
     mat.blend_method = 'BLEND' # Alpha Blend, Render polygon transparent, depending on alpha channel of the texture.
     mat.use_nodes = True
@@ -2365,69 +2509,10 @@ def create_material_profile(name, data_texture_path, nr_of_files=498):
     # clear all nodes to start clean
     nodes.clear()
 
-    node_position = nodes.new(type="ShaderNodeTexCoord")
-    #nodes.new(type='ShaderNodeNewGeometry')
-    node_position.location = -2000, 150
-    # bpy.ops.node.add_node(use_transform=True, type="ShaderNodeNewGeometry", visible_output="Position")
-
-    # Length - R
-    node_vec_length = nodes.new(type='ShaderNodeVectorMath')
-    node_vec_length.operation = "LENGTH"
-    node_vec_length.location = -1800, 150
-
-    # GET THE THETA UV INDEX!
-    # Sep XYZ
-    sep_for_Z = nodes.new("ShaderNodeSeparateXYZ")
-    sep_for_Z.location = (-1500, -200)
-
-    # Div Z/R
-    node_Z_div_R = nodes.new(type="ShaderNodeMath")
-    node_Z_div_R.operation = "DIVIDE"
-    node_Z_div_R.location = -1300, -200
-    node_Z_div_R.inputs[1].default_value = 1
-
-    # Arccos
-    # bpy.ops.node.add_node(settings=[{"name":"operation", "value":"'ARCCOSINE'"}], use_transform=True, type="ShaderNodeMath")
-    node_acos = nodes.new(type="ShaderNodeMath")
-    node_acos.operation = "ARCCOSINE"
-    node_acos.location = -1100, -200
-
-    # divide pi
-    node_div_pi = nodes.new(type="ShaderNodeMath")
-    node_div_pi.operation = "DIVIDE"
-    node_div_pi.location = -900, -200
-    node_div_pi.inputs[1].default_value = math.pi
-    # END: GET THE THETA UV INDEX!
-
-    # Radius attribute
-    node_maxRadius_attri = nodes.new(type='ShaderNodeAttribute')
-    node_maxRadius_attri.attribute_name = "StarRadiusAttribute"
-    node_maxRadius_attri.location = -1100, 0
-
-    # Divide length/max
-    node_divide = nodes.new(type="ShaderNodeMath")
-    node_divide.operation = "DIVIDE"
-    node_divide.location = -900, 150
-    node_divide.inputs[1].default_value = 10
-
-    # CombineXYZ
-    node_XYZ = nodes.new(type="ShaderNodeCombineXYZ")
-    node_XYZ.location = -700, 150
-    
-
-    # ImageTexture
-    node_ShaderNodeTexImage = nodes.new(type='ShaderNodeTexImage')
-    node_ShaderNodeTexImage.location = -500, 150
-    node_ShaderNodeTexImage.image = img 
-    node_ShaderNodeTexImage.extension = 'CLIP'
-    node_ShaderNodeTexImage.image_user.frame_duration = nr_of_files
-    node_ShaderNodeTexImage.image_user.frame_start = 0
-    node_ShaderNodeTexImage.image_user.frame_offset = 1
-    node_ShaderNodeTexImage.image_user.use_auto_refresh = True
-
-    for i in node_ShaderNodeTexImage.inputs:
-        print(i, i.type)
-    # bpy.ops.node.add_node(use_transform=True, type="ShaderNodeTexImage")
+    node_attr = nodes.new(type='ShaderNodeAttribute')
+    node_attr.name = "Profile Color Attribute"
+    node_attr.attribute_name = profile_color_attr_name
+    node_attr.location = -300, 150
 
     # Emission Shader
     node_emission = nodes.new(type='ShaderNodeEmission')#ShaderNodeBsdfDiffuse')
@@ -2438,52 +2523,39 @@ def create_material_profile(name, data_texture_path, nr_of_files=498):
     node_output = nodes.new(type='ShaderNodeOutputMaterial')
     node_output.location = 200, 150
 
-    # # link nodes
     links = mat.node_tree.links
-    link_position_length = links.new(node_position.outputs[3], node_vec_length.inputs[0])
-    link_position_sepXYZ = links.new(node_position.outputs[3], sep_for_Z.inputs[0])
-
-    # The math node is a bit tricky in its output sockets
-    if node_vec_length.outputs[0].type == "VALUE": i = 0
-    else: i = 1
-    link_length_div = links.new(node_vec_length.outputs[i], node_divide.inputs[0])
-
-    link_maxRadius_div = links.new(node_maxRadius_attri.outputs[2], node_divide.inputs[1])
-    link_div_XYZ = links.new(node_divide.outputs[0], node_XYZ.inputs[0])
-
-    link_sepXYZ_ZdivR = links.new(sep_for_Z.outputs[2], node_Z_div_R.inputs[0])
-    link_length_ZdivR = links.new(node_vec_length.outputs[i], node_Z_div_R.inputs[1])
-    link_ZdivR_arccos = links.new(node_Z_div_R.outputs[0], node_acos.inputs[0])
-    link_arccos_divPi = links.new(node_acos.outputs[0], node_div_pi.inputs[0])
-
-    link_theta_XYZ = links.new(node_div_pi.outputs[0], node_XYZ.inputs[1])
-
-    link_XYZ_text = links.new(node_XYZ.outputs[0], node_ShaderNodeTexImage.inputs[0])
-    link_text_emm = links.new(node_ShaderNodeTexImage.outputs[0], node_emission.inputs[0])
-    link_emm_out = links.new(node_emission.outputs[0], node_output.inputs[0])
+    links.new(node_attr.outputs[0], node_emission.inputs[0])
+    links.new(node_emission.outputs[0], node_output.inputs[0])
     return mat
 
 # ######################################################
-# Update the material/shader profile used to color a pie side
+# Update the geometry-nodes profile-color image used to color a pie side
+# (previously a material update - see create_material_profile's docstring
+# for why the actual image now lives in geometry nodes instead)
 # ######################################################
-def update_material_profile(mat, data_texture_path):
-    '''Updates a material with another texture file. Works for both data_t_r profile
-    data as well as the chemical profiles'''
-    nodes = mat.node_tree.nodes
-    print(nodes)
-    if 'Image Texture' in nodes:
-        if os.path.isfile(data_texture_path):
-
-            img = load_texture(data_texture_path)
-            img.source = 'SEQUENCE'
-            nodes['Image Texture'].image = img
-            return True
+def update_geo_nodes_profile_color(obj, data_texture_path):
+    '''Swaps which baked image sequence add_geo_nodes_profile's profile-color
+    chain samples from (e.g. when the sidebar's profile-label dropdown
+    changes from "chem" to "logT"), by finding the "Profile Color Image"
+    GeometryNodeInputImage node inside obj's Nodes modifier and reloading it
+    with a new image. Returns True on success, False if the node/file wasn't
+    found (mirrors the old update_material_profile's return convention).'''
+    if not os.path.isfile(data_texture_path):
+        return False
+    for mod in obj.modifiers:
+        if mod.type == 'NODES' and mod.node_group is not None:
+            node = mod.node_group.nodes.get("Profile Color Image")
+            if node is not None:
+                img = load_texture(data_texture_path)
+                img.source = 'SEQUENCE'
+                node.image = img
+                return True
     return False
 # ######################################################
 # Create material/shader for the outside shell of a pie
 # ######################################################
 def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparency=0.0, add_surface_detail=False, \
-                    emission_strength_source_obj=None):
+                    emission_strength_source_obj=None, time_index_source_obj=None):
     '''add_surface_detail=True builds the full "dynamic star surface" shader
     network via _build_star_surface_shader_network instead of the generic
     Emission+Transparent+Mix path below - see that function's docstring.
@@ -2517,7 +2589,8 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
 
     if add_surface_detail:
         _build_star_surface_shader_network(mat, node_ver_col.outputs[0], \
-                    emission_strength_source_obj=emission_strength_source_obj)
+                    emission_strength_source_obj=emission_strength_source_obj, \
+                    time_index_source_obj=time_index_source_obj)
         return mat
 
     # Emission Shader
@@ -2544,23 +2617,31 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
 
     return mat
 
-def _add_frame_driver(socket, index=None, expression='frame'):
-    '''Adds a driver on socket's default_value (or a specific vector/color
-    component if index is given) reading scene.frame_current as the variable
-    "frame". Factors out the boilerplate behind the #frame driver pattern used
-    throughout this file for anything needing a custom (scaled/offset)
-    expression rather than a direct 1:1 frame link.'''
-    fcurve = socket.driver_add("default_value", index) if index is not None else socket.driver_add("default_value")
+def _add_time_index_driver(rna_struct, data_path, source_obj, index=None, expression='time_index'):
+    '''Adds a driver on rna_struct.<data_path> (or a specific vector/color
+    component if index is given) reading source_obj.timeIndex - the shared,
+    user-animatable "Time Index" property (see Object.timeIndex's own
+    registration in __init__.py) - as the variable "time_index". Replaces
+    what used to be a direct link to the scene's own frame number
+    (Ben: "all nodes that are now directly driven by frame number, instead
+    link to an input in the sidebar" - so the user can keyframe playback
+    independently of the scene frame, for both the star pies and the binary).
+    Factors out the boilerplate behind that pattern, used throughout this
+    file for anything needing a custom (scaled/offset) expression rather than
+    a direct 1:1 time_index link. rna_struct is typically a node input
+    socket (data_path="default_value") or a node itself for a plain
+    property like FunctionNodeInputVector's "vector" (data_path="vector").'''
+    fcurve = rna_struct.driver_add(data_path, index) if index is not None else rna_struct.driver_add(data_path)
     dr = fcurve.driver
     var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
+    var.name = "time_index"
+    var.targets[0].id_type = 'OBJECT'
+    var.targets[0].id = source_obj
+    var.targets[0].data_path = "timeIndex"
     dr.expression = expression
     return dr
 
-def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength_source_obj=None):
+def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength_source_obj=None, time_index_source_obj=None):
     '''Builds the full star-surface shader (all the way to Material Output),
     ported from Ben's hand-built example file
     (examples/example_style_outside sphere_of_star.blend, material
@@ -2599,7 +2680,8 @@ def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength
     noise.inputs['Roughness'].default_value = 0.7
     noise.inputs['Lacunarity'].default_value = 2.0
     noise.inputs['Distortion'].default_value = 2.4
-    _add_frame_driver(noise.inputs['Scale'], expression='frame/300 + 5')
+    if time_index_source_obj is not None:
+        _add_time_index_driver(noise.inputs['Scale'], "default_value", time_index_source_obj, expression='time_index/300 + 5')
 
     noise_ramp = nodes.new(type='ShaderNodeValToRGB')
     noise_ramp.location = -680, 400
@@ -2805,23 +2887,31 @@ DEFAULT_BINARY_SCALE = 0.01
 # constraint keeps it facing the camera.
 # ######################################################
 def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2.0, decimals=0,
-                                binary_scale_source_obj=None, extra_lines=None):
-    '''Creates a text object that always shows the current frame number (plus
+                                binary_scale_source_obj=None, extra_lines=None, nr_of_files=498):
+    '''Creates a text object that always shows the current Time Index (plus
     optionally more info lines below it), and always faces camera_obj (or the
     scene's active camera if none given). Returns the created object.
 
     extra_lines: optional list of dicts, one per additional line of info shown
-    below the frame number, each sampled with the same frame-driven UV as the
-    frame number itself:
+    below the Time Index, each sampled with the same time-index-driven UV as
+    that line itself:
       {"label": str, "texture_path": str, "texture_max_value": float,
        "decimals": int (optional, default 2), "suffix": str (optional, default "")}
 
-    binary_scale_source_obj: if given (the shared "Binary" empty), the
-    display's position and text size get drivers reading its binaryScale
-    property, scaled proportionally from the location/size passed in here
-    (assumed calibrated for binaryScale == DEFAULT_BINARY_SCALE) - so the whole
-    display grows/shrinks and moves with the rest of the system instead of
-    staying fixed regardless of the "Scale Binary" setting.'''
+    binary_scale_source_obj: if given (the shared "Binary" empty, or the
+    star-pie's own root empty for a single-star display), the display's
+    position and text size get drivers reading its binaryScale property,
+    scaled proportionally from the location/size passed in here (assumed
+    calibrated for binaryScale == DEFAULT_BINARY_SCALE) - so the whole display
+    grows/shrinks and moves with the rest of the system instead of staying
+    fixed regardless of the "Scale Binary" setting. This same object is also
+    where the displayed Time Index and the extra_lines' sampling both read
+    their timeIndex from - see _add_time_index_driver.
+
+    nr_of_files must match the actual t_resolution the extra_lines' textures
+    were baked at (previously hardcoded to 499, silently wrong for any
+    dataset baked at a different resolution - the same class of bug as
+    add_geo_nodes_profile's own nr_of_files, see [[tulips3d-binary-bugs]]).'''
     extra_lines = extra_lines or []
 
     mesh = bpy.data.meshes.new(name + "_mesh")
@@ -2856,34 +2946,32 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
     output_node = nodes.new('NodeGroupOutput')
     output_node.location = (2000, 0)
 
-    # The current frame, straight from Blender - no manual driver needed for
-    # this bit (unlike the "#frame" driver used elsewhere in this file),
-    # Geometry Nodes has a dedicated node for it.
-    scene_time_node = nodes.new('GeometryNodeInputSceneTime')
-    scene_time_node.location = (-2000, 200)
+    # The displayed Time Index itself - a plain Value node driven straight
+    # from binary_scale_source_obj.timeIndex (GeometryNodeInputSceneTime,
+    # used here previously, has no equivalent for a custom property - this
+    # is the same _add_time_index_driver as everywhere else, just with a
+    # trivial 1:1 expression instead of a scaled/offset one).
+    time_index_value_node = nodes.new('ShaderNodeValue')
+    time_index_value_node.location = (-2000, 200)
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(time_index_value_node.outputs[0], "default_value", binary_scale_source_obj)
 
-    # Frame-driven UV for sampling extra_lines' textures - same #frame-driver
-    # pattern as add_geo_nodes_profile, reused here since Scene Time only gives
-    # the raw frame number, not a ready-to-sample UV vector.
+    # Pixel-centered time-index->UV for sampling extra_lines' textures - same
+    # convention as everywhere else in this file.
     frame_input_vector_node = nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-2000, -200)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
     scale_frame_vector_node.location = (-1800, -200)
-    scale_frame_vector_node.inputs[3].default_value = 1. / 499  # matches add_geo_nodes_profile's default nr_of_files=498
+    scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
     links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
 
     y = 0
     line_string_sockets = [
-        _build_info_line(node_group, scene_time_node.outputs['Frame'], "Frame: ", "", decimals, x=-1600, y=y)
+        _build_info_line(node_group, time_index_value_node.outputs[0], "Time index: ", "", decimals, x=-1600, y=y)
     ]
 
     # Extra lines: each sampled from its own texture, same frame-driven UV
@@ -3093,13 +3181,8 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
     # textures using the identical convention). ---
     frame_input_vector_node = nodes.new("FunctionNodeInputVector")
     frame_input_vector_node.location = (-1400, -400)
-    dr = frame_input_vector_node.driver_add("vector", 0).driver
-    var = dr.variables.new()
-    var.name = "frame"
-    var.targets[0].id_type = 'SCENE'
-    var.targets[0].id = bpy.data.scenes[bpy.context.scene.name]
-    var.targets[0].data_path = 'frame_current'
-    dr.expression = 'frame - 1 + 0.5'
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
