@@ -577,6 +577,62 @@ def make_roche_lobe_mesh(ob_name, n_theta=24, n_phi=24):
 
 
 # ######################################################
+# Mass-transfer stream connecting the two stars (Ben: "make a connection
+# between the two stars ... that visualizes the mass transfer")
+# ######################################################
+def make_mass_transfer_stream_mesh(ob_name, n_segments=24, n_sides=16, r_min=0.15, r_max=0.45):
+    '''Builds a REST-shape tube along the local +X axis, from x=-1 to x=+1
+    (n_segments+1 rings, n_sides vertices per ring), open at both ends (no
+    end caps - it is meant to visually merge INTO each star's own opaque
+    surface once positioned there by the geometry-nodes deformation, not be
+    a standalone capped solid). Only the OVERALL length/position (per-frame,
+    from each star's own r1/r2 distance and Rmax radius) and OVERALL
+    thickness (a sidebar-adjustable uniform Y/Z scale, see
+    generate_nodes.add_geo_nodes_mass_transfer_stream) are driven at
+    runtime - the TAPER SHAPE itself (narrower in the middle, near the L1
+    "neck", wider where it blends into each star) is baked into this rest
+    mesh once here, via a simple parabolic profile
+    radius(u) = r_min + (r_max-r_min)*u**2 (u = the ring's own rest-X
+    position, so u=0 at the middle, u=+-1 at the two ends) - a stylized
+    stand-in for the pinch-at-L1 shape real accretion streams have (see
+    examples/eso1230a-1401415947.jpg for the reference look Ben pointed to),
+    not a physically-derived stream trajectory - that level of detail is
+    out of scope here ("you can ignore a possible disk ... only the
+    connecting mass flow").'''
+    delete_existing_object(ob_name)
+
+    verts = []
+    for i in range(n_segments + 1):
+        u = -1.0 + 2.0 * i / n_segments
+        radius = r_min + (r_max - r_min) * (u ** 2)
+        for j in range(n_sides):
+            angle = 2. * math.pi * j / n_sides
+            verts.append((u, radius * math.cos(angle), radius * math.sin(angle)))
+
+    def vidx(i, j):
+        return i * n_sides + (j % n_sides)
+
+    faces = []
+    for i in range(n_segments):
+        for j in range(n_sides):
+            faces.append((vidx(i, j), vidx(i, j+1), vidx(i+1, j+1), vidx(i+1, j)))
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    bpy.ops.object.shade_smooth()
+
+    return ob
+
+
+# ######################################################
 # Make star outside
 # ######################################################
 # Usage:

@@ -136,7 +136,7 @@ class tulips3d_create_binary(bpy.types.Operator):
         # see SIDEBAR_PT_tulips3d_panel.draw(). Every object's radius/distance Math
         # nodes get a driver reading this same property (add_binary_scale_driver in
         # generate_nodes.py), so one slider rescales the whole system together.
-        empty.binaryScale = 0.1
+        empty.binaryScale = 0.01
 
         # ---------------------------------------------
         # Start adding the GEO NODES and SHADERS
@@ -153,7 +153,13 @@ class tulips3d_create_binary(bpy.types.Operator):
         Rmax_exr_filename = data_t[rmax_units_label]["filename"]
         Rmax_exr_max_val = data_t[rmax_units_label]["max_value"]
         Rmax_exr_path = os.path.join(text_path1, Rmax_exr_filename)
-        
+        # Captured under star-1-specific names since Rmax_exr_path/
+        # Rmax_exr_max_val get reassigned by star 2's own block below (same
+        # variable names reused per-star, matching r1/r2's own convention)
+        # - needed again later for the mass-transfer stream, which needs
+        # BOTH stars' own radius at once.
+        Rmax1_exr_path, Rmax1_exr_max_val = Rmax_exr_path, Rmax_exr_max_val
+
         Teff_exr_filename = data_t["colored_logTeff"]["filename"]
         Teff_exr_path = os.path.join(text_path1, Teff_exr_filename)
         print(os.path.isfile(Teff_exr_path), Teff_exr_path)
@@ -184,7 +190,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                     base_mesh_radius=BLENDER_STAR_SCALE)
         material_name = ob_star1.name+"_Teff_mat"
         ob_star1.data.materials.append(
-            generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, add_surface_detail=True))
+            generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, add_surface_detail=True, \
+                emission_strength_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 1 - physically-shaped equipotential surface (see
@@ -224,8 +231,28 @@ class tulips3d_create_binary(bpy.types.Operator):
                     shape_texture_path=rl_shape_path_1, shape_texture_max_value=rl_shape_max_1,\
                     shape_n_theta=rl_n_theta_1, shape_n_phi=rl_n_phi_1)
         material_name = RL_sphere1.name+"_rochelobe_mat"
-        RL_sphere1.data.materials.append(
-                    generate_nodes.create_material_pie_shell(material_name, color_attr_name="Mdot_attr", transparency=RL_sphere1.rochelobeTransparency))
+        rl1_mat = generate_nodes.create_material_pie_shell(
+            material_name, color_attr_name="Mdot_attr", transparency=empty.rochelobeTransparency)
+        RL_sphere1.data.materials.append(rl1_mat)
+        generate_nodes.add_rochelobe_transparency_driver(rl1_mat, empty)
+
+        # ---------------------------------------------
+        # "M1" label above star 1 - tracks the star's own orbital offset AND
+        # current radius (so it stays a fixed height above the surface as
+        # the star grows/shrinks, not a fixed world-space height), scales
+        # with binaryScale like everything else, and faces the y direction
+        # (Ben's explicit request) rather than tracking the camera.
+        if r1_exr_path is not None:
+            m1_label = generate_nodes.create_star_label(
+                ob_name1 + "_M1_label", "M1",
+                radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
+                distance_texture_path=r1_exr_path, distance_texture_max_value=r1_exr_max_val, distance_sign=-1.0,
+                nr_of_files=d1.get(key.t_resolution, 498),
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+            m1_label.parent = empty
+            generate_nodes.add_visibility_toggle_driver(m1_label, empty, "showStarLabels")
+        else:
+            print("Warning: 'r1' not found in prepped data - M1 label not created.")
 
         # ---------------------------------------------
         # STAR 2
@@ -237,7 +264,8 @@ class tulips3d_create_binary(bpy.types.Operator):
         Rmax_exr_filename = data_t2[rmax_units_label]["filename"]
         Rmax_exr_max_val = data_t2[rmax_units_label]["max_value"]
         Rmax_exr_path = os.path.join(text_path2, Rmax_exr_filename)
-        
+        Rmax2_exr_path, Rmax2_exr_max_val = Rmax_exr_path, Rmax_exr_max_val
+
         Teff_exr_filename = data_t2["colored_logTeff"]["filename"]
         Teff_exr_path = os.path.join(text_path2, Teff_exr_filename)
         print(os.path.isfile(Teff_exr_path), Teff_exr_path)
@@ -267,7 +295,8 @@ class tulips3d_create_binary(bpy.types.Operator):
         material_name = ob_star2.name+"_Teff_mat"
         ob_star2.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, \
-                color_attr_name=Teff_attr_name, add_surface_detail=True))
+                color_attr_name=Teff_attr_name, add_surface_detail=True, \
+                emission_strength_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 2 - see the star 1 section above for the full
@@ -304,9 +333,25 @@ class tulips3d_create_binary(bpy.types.Operator):
                     shape_texture_path=rl_shape_path_2, shape_texture_max_value=rl_shape_max_2,\
                     shape_n_theta=rl_n_theta_2, shape_n_phi=rl_n_phi_2)
         material_name = RL_sphere2.name+"_rochelobe_mat"
-        RL_sphere2.data.materials.append(
-                    generate_nodes.create_material_pie_shell(material_name, \
-                        color_attr_name="Mdot_attr", transparency=RL_sphere2.rochelobeTransparency))
+        rl2_mat = generate_nodes.create_material_pie_shell(
+            material_name, color_attr_name="Mdot_attr", transparency=empty.rochelobeTransparency)
+        RL_sphere2.data.materials.append(rl2_mat)
+        generate_nodes.add_rochelobe_transparency_driver(rl2_mat, empty)
+
+        # ---------------------------------------------
+        # "M2" label above star 2 - see the M1 section above for the full
+        # explanation.
+        if r2_exr_path is not None:
+            m2_label = generate_nodes.create_star_label(
+                ob_name2 + "_M2_label", "M2",
+                radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
+                distance_texture_path=r2_exr_path, distance_texture_max_value=r2_exr_max_val, distance_sign=1.0,
+                nr_of_files=d2.get(key.t_resolution, 498),
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+            m2_label.parent = empty
+            generate_nodes.add_visibility_toggle_driver(m2_label, empty, "showStarLabels")
+        else:
+            print("Warning: 'r2' not found in prepped data - M2 label not created.")
 
         # ---------------------------------------------
         # L1 (inner Lagrangian) point marker - sits between the two stars,
@@ -315,6 +360,7 @@ class tulips3d_create_binary(bpy.types.Operator):
         # in both stars' own prep passes (same reasoning as r1/r2 both being
         # present in each star's own data_t), so either d1 or d2 works -
         # arbitrarily uses d1's.
+        l1_marker = None
         l1_info = data_t.get("L1_dist_from_CM")
         if l1_info:
             l1_exr_path = os.path.join(text_path1, l1_info["filename"])
@@ -331,7 +377,8 @@ class tulips3d_create_binary(bpy.types.Operator):
             generate_nodes.add_geo_nodes_l1_marker(l1_marker, \
                         distance_texture_path=l1_exr_path, distance_texture_max_value=l1_exr_max_val,\
                         nr_of_files=d1.get(key.t_resolution, 498),\
-                        binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                        binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,\
+                        marker_scale_source_obj=empty)
 
             l1_mat = bpy.data.materials.new(l1_marker.name+"_mat")
             l1_mat.use_nodes = True
@@ -352,6 +399,7 @@ class tulips3d_create_binary(bpy.types.Operator):
         # it's already fully generic (any signed distance-from-CM texture,
         # no L1-specific assumption baked in), so no new geo-nodes function
         # is needed - just the new L2_dist_from_CM/L3_dist_from_CM textures.
+        lx_markers = {}  # label -> marker object, needed again below to Z-lift onto the potential landscape
         for marker_key, label, color in (
             ("L2_dist_from_CM", "L2", (1.0, 0.55, 0.1, 1.0)),   # orange, matches no other element - distinct from the now-all-yellow equipotential rings
             ("L3_dist_from_CM", "L3", (0.85, 0.2, 0.75, 1.0)),  # magenta
@@ -372,7 +420,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                 generate_nodes.add_geo_nodes_l1_marker(lx_marker, \
                             distance_texture_path=marker_exr_path, distance_texture_max_value=marker_exr_max_val,\
                             nr_of_files=d1.get(key.t_resolution, 498),\
-                            binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                            binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,\
+                            marker_scale_source_obj=empty)
 
                 lx_mat = bpy.data.materials.new(lx_marker.name+"_mat")
                 lx_mat.use_nodes = True
@@ -383,8 +432,106 @@ class tulips3d_create_binary(bpy.types.Operator):
                 lx_output = lx_mat.node_tree.nodes.new("ShaderNodeOutputMaterial")
                 lx_mat.node_tree.links.new(lx_emission.outputs[0], lx_output.inputs[0])
                 lx_marker.data.materials.append(lx_mat)
+                lx_markers[label] = lx_marker
             else:
                 print(f"Warning: '{marker_key}' not found in prepped data - {label} marker not created.")
+
+        # ---------------------------------------------
+        # Full 3D transparent Roche-lobe "droplet" surface, one per star - an
+        # ADDITIONAL object alongside (not a replacement for) RL_sphere1/2's
+        # own flat tube and its "..._L1_equipotential" duplicate on the
+        # potential-surface landscape below (Ben: "change the
+        # Star_Pie_?_rochelobe_sph_L1_equipotential for both stars to be a
+        # three dimensional 'spherical' surface... make the rochelobe
+        # transparent so you can see the stars inside... leave the
+        # equipotentials in the grid unchanged" - the "_L1_equipotential"
+        # name was already taken by the landscape ring, so this gets its own
+        # distinct name, "..._droplet", rather than colliding with/replacing
+        # it as an earlier pass here mistakenly did). Positioned AT the star
+        # itself (same r1/r2 distance-from-CM as RL_sphere1/2), not on the
+        # landscape, so the actual star surface is directly comparable to -
+        # and, once large enough, visible poking through - its own Roche
+        # lobe.
+        for rl_sphere, rl_shape_path, rl_shape_max, rl_n_theta, rl_n_phi, dist_path, dist_max, dist_sign, rl_x_sign, d_star in (
+            (RL_sphere1, rl_shape_path_1, rl_shape_max_1, rl_n_theta_1, rl_n_phi_1, r1_exr_path, r1_exr_max_val, -1.0, 1.0, d1),
+            (RL_sphere2, rl_shape_path_2, rl_shape_max_2, rl_n_theta_2, rl_n_phi_2, r2_exr_path, r2_exr_max_val, 1.0, -1.0, d2),
+        ):
+            if rl_shape_path is not None and dist_path is not None:
+                droplet = tulips3dGeometrySimple.make_roche_lobe_mesh(
+                    rl_sphere.name + "_droplet", n_theta=rl_n_theta, n_phi=rl_n_phi)
+                droplet.select_set(True)
+                empty.select_set(True)
+                bpy.context.view_layer.objects.active = empty
+                bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+                bpy.ops.object.select_all(action='DESELECT')
+
+                generate_nodes.add_geo_nodes_rochelobe_droplet(
+                    droplet,
+                    shape_texture_path=rl_shape_path, shape_texture_max_value=rl_shape_max,
+                    shape_n_theta=rl_n_theta, shape_n_phi=rl_n_phi,
+                    distance_texture_path=dist_path, distance_texture_max_value=dist_max,
+                    distance_sign=dist_sign, x_sign=rl_x_sign,
+                    nr_of_files=d_star.get(key.t_resolution, 498),
+                    binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+
+                droplet_mat = generate_nodes.create_material_rochelobe_droplet(
+                    droplet.name + "_mat", transparency=empty.rochelobeTransparency)
+                droplet.data.materials.append(droplet_mat)
+                generate_nodes.add_rochelobe_transparency_driver(droplet_mat, empty)
+                generate_nodes.add_visibility_toggle_driver(droplet, empty, "showRocheLobeDroplets")
+            else:
+                print(f"Warning: Roche lobe shape grid and/or distance-from-CM data not found for "
+                      f"'{rl_sphere.name}' - 3D Roche lobe droplet not created.")
+
+        # ---------------------------------------------
+        # MASS TRANSFER STREAM - a separate object connecting the two stars'
+        # own surfaces (Ben: "make a connection between the two stars ...
+        # that visualizes the mass transfer. Make it more opaque when the
+        # mdot is higher and more transparent and invisible when mdot is
+        # low", pointing to examples/eso1230a-1401415947.jpg for the look,
+        # minus the accretion disk - "only the connecting mass flow").
+        # log_abs_mdot is computed identically in both stars' own prep
+        # passes (same reasoning as L1_dist_from_CM/phi_l1_softened above),
+        # so either d1 or d2's copy works - arbitrarily uses d1's.
+        mdot_info = data_t.get("log_abs_mdot")
+        if mdot_info and r1_exr_path is not None and r2_exr_path is not None:
+            mdot_exr_path_stream = os.path.join(text_path1, mdot_info["filename"])
+            mdot_exr_max_val_stream = mdot_info["max_value"]
+            # The actual per-frame min/max of THIS run's own log_abs_mdot,
+            # read straight from the raw (unbaked) array - calibrates the
+            # opacity ramp to this dataset's own dynamic range (a fixed
+            # constant threshold would either never look transparent, or
+            # never look opaque, depending on how active this particular
+            # binary's mass transfer happens to be).
+            mdot_raw_array = np.array(d1[key.data_t]["log_abs_mdot"])
+            mdot_data_min = float(mdot_raw_array.min())
+            mdot_data_max = float(mdot_raw_array.max())
+
+            stream = tulips3dGeometrySimple.make_mass_transfer_stream_mesh(
+                empty.name + "_mass_transfer_stream")
+            stream.select_set(True)
+            empty.select_set(True)
+            bpy.context.view_layer.objects.active = empty
+            bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+            bpy.ops.object.select_all(action='DESELECT')
+
+            generate_nodes.add_geo_nodes_mass_transfer_stream(
+                stream,
+                r1_texture_path=r1_exr_path, r1_texture_max_value=r1_exr_max_val,
+                r2_texture_path=r2_exr_path, r2_texture_max_value=r2_exr_max_val,
+                radius1_texture_path=Rmax1_exr_path, radius1_texture_max_value=Rmax1_exr_max_val,
+                radius2_texture_path=Rmax2_exr_path, radius2_texture_max_value=Rmax2_exr_max_val,
+                mdot_texture_path=mdot_exr_path_stream, mdot_texture_max_value=mdot_exr_max_val_stream,
+                mdot_data_min=mdot_data_min, mdot_data_max=mdot_data_max,
+                nr_of_files=d1.get(key.t_resolution, 498),
+                thickness_source_obj=empty,
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+
+            stream.data.materials.append(
+                generate_nodes.create_material_mass_transfer_stream(stream.name + "_mat"))
+        else:
+            print("Warning: 'log_abs_mdot' and/or r1/r2 not found in prepped data - "
+                  "mass transfer stream not created.")
 
         # ---------------------------------------------
         # ROCHE POTENTIAL SURFACE - prototype "landscape" visualization of the
@@ -433,6 +580,7 @@ class tulips3d_create_binary(bpy.types.Operator):
             pot_mat = generate_nodes.create_material_wireframe(
                 potential_surface.name + "_mat", color=(0.3, 0.7, 1.0, 1.0), strength=2.0)
             potential_surface.data.materials.append(pot_mat)
+            generate_nodes.add_visibility_toggle_driver(potential_surface, empty, "showPotentialGrid")
 
             # --- L1 equipotential ring, drawn ON the landscape (Ben: "draw
             # the equipotential that goes through the L1 point in the
@@ -444,11 +592,32 @@ class tulips3d_create_binary(bpy.types.Operator):
             # untouched - "keep the tube for now aswell"), duplicate them
             # and add ONE extra Z-lift modifier that places the duplicate at
             # the landscape's own elevation for Phi(L1), using the same
-            # height/z_offset formula as the surface itself.
+            # height/z_offset formula as the surface itself. Ben: "leave the
+            # equipotentials ... in the grid unchanged" - this object (and
+            # its name, "..._L1_equipotential") stays exactly as it was;
+            # the new 3D transparent droplet above is a separate,
+            # additional object ("..._droplet") so the two don't collide.
             phi_l1_info = data_t.get("phi_l1_softened")
             if phi_l1_info:
                 phi_l1_exr_path = os.path.join(text_path1, phi_l1_info["filename"])
                 phi_l1_exr_max_val = phi_l1_info["max_value"]
+
+                # L1 marker itself was floating at Z=0 (add_geo_nodes_l1_marker
+                # only ever positions it in X) - Ben: "the L1,2,3 points are now
+                # floating above the potential grid, can you put them exactly
+                # on the grid?" Lift it onto the landscape with the exact same
+                # height/z_offset formula as the surface and the L1
+                # equipotential ring below (same phi_l1_softened value, since
+                # every point of the Roche lobe boundary - including L1 itself -
+                # sits at exactly this one potential value by construction).
+                if l1_marker is not None:
+                    generate_nodes.add_geo_nodes_z_lift(
+                        l1_marker,
+                        height_texture_path=phi_l1_exr_path, height_texture_max_value=phi_l1_exr_max_val,
+                        nr_of_files=d1.get(key.t_resolution, 498),
+                        height_scale=3.0, z_offset=1.0,
+                        binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                    generate_nodes.add_visibility_toggle_driver(l1_marker, empty, "showLPointMarkers")
 
                 for rl_sphere, suffix in ((RL_sphere1, "1"), (RL_sphere2, "2")):
                     ring = rl_sphere.copy()
@@ -476,6 +645,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     ring_mat = generate_nodes.create_material_wireframe(
                         ring.name + "_mat", color=(1.0, 0.9, 0.2, 1.0), strength=4.0)
                     ring.data.materials.append(ring_mat)
+                    generate_nodes.add_visibility_toggle_driver(ring, empty, "showEquipotentialLines")
             else:
                 print("Warning: 'phi_l1_softened' not found in prepped data - "
                       "L1 equipotential ring not created.")
@@ -515,26 +685,41 @@ class tulips3d_create_binary(bpy.types.Operator):
                         height_scale=3.0, z_offset=1.0,
                         binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
 
+                    # Lift the L2/L3 marker itself onto the landscape too, same
+                    # reasoning/formula as the L1 marker above.
+                    lx_marker_obj = lx_markers.get(label)
+                    if lx_marker_obj is not None:
+                        generate_nodes.add_geo_nodes_z_lift(
+                            lx_marker_obj,
+                            height_texture_path=os.path.join(text_path1, height_info["filename"]),
+                            height_texture_max_value=height_info["max_value"],
+                            nr_of_files=d1.get(key.t_resolution, 498),
+                            height_scale=3.0, z_offset=1.0,
+                            binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                        generate_nodes.add_visibility_toggle_driver(lx_marker_obj, empty, "showLPointMarkers")
+
                     # Wireframe (used for the main surface and the L1 ring's
                     # duplicated tube) silently drops loose-edge-only
                     # geometry - make_equipotential_ring_mesh's bare closed
                     # loop has no faces at all, so it needs Skin instead
                     # (verified: Wireframe gave 0 evaluated vertices here).
                     # Ben: "same thickness and aesthetic as the L1 contour" -
-                    # L1's actual tube radius is base_mesh_radius *
-                    # rochelobeThickness (default 0.03) * binaryScale (see
-                    # generate_nodes.add_geo_nodes_profile's shape_tube_radius) -
-                    # matched here exactly via the same base_thickness value
-                    # and a binaryScale driver on every skin vertex.
+                    # matched via the SAME shared Object.rochelobeThickness
+                    # sidebar slider the L1 tubes use (thickness_source_obj),
+                    # not a fixed constant - Ben: "Thickness feature of the
+                    # roche lobes only works on the two L1 curves, not the
+                    # other equipotentials."
                     generate_nodes.add_skin_modifier(
-                        outer_ring, radius=BLENDER_STAR_SCALE * 0.03,
-                        binary_scale_source_obj=empty, base_thickness=BLENDER_STAR_SCALE * 0.03)
+                        outer_ring, radius=BLENDER_STAR_SCALE * empty.rochelobeThickness,
+                        binary_scale_source_obj=empty, base_thickness=BLENDER_STAR_SCALE * 0.03,
+                        thickness_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
 
                     # Same color/brightness as the L1 ring - all three
                     # equipotentials now read as one consistent "family".
                     outer_mat = generate_nodes.create_material_wireframe(
                         outer_ring.name + "_mat", color=(1.0, 0.9, 0.2, 1.0), strength=4.0)
                     outer_ring.data.materials.append(outer_mat)
+                    generate_nodes.add_visibility_toggle_driver(outer_ring, empty, "showEquipotentialLines")
                 else:
                     print(f"Warning: '{label}' equipotential ring data not found in prepped data - "
                           f"{label} ring not created.")
@@ -767,17 +952,6 @@ def update_profile(scene, context):
             profile_path2 = get_profile_texture_path(ob.parent, directory, selected_profile)
             print("Update succes: ", generate_nodes.update_material_profile(mat, profile_path2))
 
-def update_rochelobe_transparency(self, context):
-    '''Update callback for Object.rochelobeTransparency: pushes the slider value
-    into the Mix Shader Fac input of the Roche lobe shell material (see
-    generate_nodes.create_material_pie_shell), live in the viewport/render.'''
-    for slot in self.material_slots:
-        mat = slot.material
-        if mat is None or not mat.use_nodes:
-            continue
-        for node in mat.node_tree.nodes:
-            if node.type == 'MIX_SHADER':
-                node.inputs[0].default_value = self.rochelobeTransparency
 
 # ######################################################
 # UI
@@ -919,16 +1093,47 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                     col.label(text = "Opening factor: ")
                     col.prop(ob, "starOpeningFactor")
 
-                if context.object['pie_type'] == "rochelobe_sph":
-                    col.separator(factor=1.0, type='LINE')
-                    col.label(text = "Roche Lobe: ")
-                    col.prop(ob, "rochelobeTransparency")
-                    col.prop(ob, "rochelobeThickness")
+            # Binary-system controls: shown for ANY object belonging to a
+            # binary system - whichever of its objects (star, Roche lobe
+            # tube, 3D droplet, M1/M2 label, L1/L2/L3 marker, potential
+            # surface, ...) happens to be selected, or the "Binary" empty
+            # itself - not gated on the selected object's own pie_type, so
+            # all three groups are always available together (Ben: "I want
+            # the sidebar to always show all the options whichever object
+            # of the binary you select"). All values live on the shared
+            # "Binary" empty (one value for the whole system), so editing
+            # any of them here always affects the whole binary regardless
+            # of which object triggered this panel to show.
+            binary_empty = None
+            if context.object.name == "Binary":
+                binary_empty = context.object
+            elif context.object.parent is not None and context.object.parent.name == "Binary":
+                binary_empty = context.object.parent
 
-                if context.object['pie_type'] in ("star_sph", "rochelobe_sph") and context.object.parent:
-                    col.separator(factor=1.0, type='LINE')
-                    col.label(text = "Binary System: ")
-                    col.prop(context.object.parent, "binaryScale")
+            if binary_empty is not None:
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Star options")
+                col.prop(binary_empty, "starEmissionStrength")
+                col.prop(binary_empty, "showStarLabels")
+                col.prop(binary_empty, "starLabelScale")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Binary System")
+                col.prop(binary_empty, "binaryScale")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Roche Lobes")
+                col.prop(binary_empty, "showPotentialGrid")
+                col.prop(binary_empty, "showEquipotentialLines")
+                col.prop(binary_empty, "rochelobeThickness")
+                col.prop(binary_empty, "showLPointMarkers")
+                col.prop(binary_empty, "lPointMarkerScale")
+                col.prop(binary_empty, "showRocheLobeDroplets")
+                col.prop(binary_empty, "rochelobeTransparency")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Mass Transfer")
+                col.prop(binary_empty, "massTransferThickness")
 
 # ######################################################
 # REGISTERING AND STUFF
@@ -955,19 +1160,31 @@ def register():
         items=get_prof_enum,\
         update=update_profile)#mesaDataProfEnum_update)
 
-    bpy.types.Object.rochelobeTransparency = bpy.props.FloatProperty(
-        name="Transparency",
-        description="Mix Shader factor for the Roche lobe shell (0 = fully opaque emission, 1 = fully transparent)",
-        default=0.0,  # solid by default now that the shape is a thin ring, not a full sphere blob
-        min=0.0,
-        max=1.0,
-        update=update_rochelobe_transparency,
+    # Lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts a driver directly on
+    # the potential_surface object's hide_viewport/hide_render reading this
+    # same property. Ben: "add a toggle... to hide/show the potential grid."
+    bpy.types.Object.showPotentialGrid = bpy.props.BoolProperty(
+        name="Show Potential Grid",
+        description="Show or hide the Roche potential surface (wireframe landscape)",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty, same pattern as
+    # showPotentialGrid above - covers all 4 equipotential-ring objects (the
+    # two per-star L1 rings on the landscape, and the L2/L3 rings).
+    bpy.types.Object.showEquipotentialLines = bpy.props.BoolProperty(
+        name="Show Equipotential Lines",
+        description="Show or hide the L1/L2/L3 equipotential lines drawn on the potential grid",
+        default=True,
     )
 
     # Radius of the Roche lobe curve's circular tube cross-section, as a
-    # fraction of the star's base mesh radius (BLENDER_STAR_SCALE). No
-    # update= callback needed: generate_nodes.add_geo_nodes_profile puts a
-    # driver directly on the tube-radius Math node reading this same
+    # fraction of the star's base mesh radius (BLENDER_STAR_SCALE). Also
+    # lives on the shared "Binary" empty now (see add_geo_nodes_profile's
+    # shape_tube_radius). No update= callback needed: generate_nodes.
+    # add_geo_nodes_profile puts a driver directly on the tube-radius Math
+    # node reading this same
     # property (combined with binaryScale), so Blender's dependency graph
     # propagates a change live, same reasoning as binaryScale below.
     bpy.types.Object.rochelobeThickness = bpy.props.FloatProperty(
@@ -978,6 +1195,68 @@ def register():
         max=0.3,
     )
 
+    # Also lives on the shared "Binary" empty, same pattern as
+    # showPotentialGrid above - covers all three L1/L2/L3 marker objects.
+    bpy.types.Object.showLPointMarkers = bpy.props.BoolProperty(
+        name="Show L1/L2/L3 Points",
+        description="Show or hide the L1/L2/L3 Lagrangian point marker spheres",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty, same pattern as
+    # rochelobeThickness above. No update= callback needed: generate_nodes.
+    # add_geo_nodes_l1_marker puts a driver directly on each L1/L2/L3
+    # marker's Transform Scale socket reading this same property (combined
+    # with binaryScale), so Blender's dependency graph propagates a change
+    # to all three markers automatically. Ben: "add another option... a
+    # scaling for the spheres that indicate the L1, L2, and L3 points.
+    # Sometimes you cannot see them all too well." Default (0.15) matches
+    # the fixed size the markers already used before this was adjustable.
+    bpy.types.Object.lPointMarkerScale = bpy.props.FloatProperty(
+        name="L-Point Marker Scale",
+        description="Size of the L1/L2/L3 point marker spheres, as a fraction of the star's base mesh radius",
+        default=0.15,
+        min=0.01,
+        max=10.0,  # raised from 1.0 - Ben: "make it possible to make the L points even larger than is possible now"
+    )
+
+    # Also lives on the shared "Binary" empty, same pattern as
+    # showPotentialGrid above - covers both stars' 3D droplet objects.
+    bpy.types.Object.showRocheLobeDroplets = bpy.props.BoolProperty(
+        name="Show Roche Lobe Droplets",
+        description="Show or hide the full-3D transparent Roche lobe droplet surfaces",
+        default=True,
+    )
+
+    # Lives on the shared "Binary" empty (one value for both stars'
+    # tubes AND both stars' 3D droplets together), same pattern as
+    # binaryScale below. No update= callback needed:
+    # generate_nodes.add_rochelobe_transparency_driver puts a driver
+    # directly on each of the 4 materials' Mix Shader Fac input reading
+    # this same property, so Blender's dependency graph propagates a
+    # change to all of them automatically.
+    bpy.types.Object.rochelobeTransparency = bpy.props.FloatProperty(
+        name="Transparency",
+        description="Mix Shader factor for the Roche lobe shells - both stars' tubes and 3D droplets (0 = fully opaque emission, 1 = fully transparent)",
+        default=0.85,
+        min=0.0,
+        max=1.0,
+    )
+
+    # Also lives on the shared "Binary" empty, same pattern as
+    # rochelobeThickness/lPointMarkerScale above. No update= callback
+    # needed: generate_nodes.add_geo_nodes_mass_transfer_stream puts a
+    # driver directly on the stream's Transform Y/Z Scale reading this same
+    # property (combined with binaryScale). Ben: "make a connection between
+    # the two stars ... that visualizes the mass transfer."
+    bpy.types.Object.massTransferThickness = bpy.props.FloatProperty(
+        name="Thickness",
+        description="Girth of the mass-transfer stream connecting the two stars, as a fraction of the star's base mesh radius",
+        default=1.0,
+        min=0.01,
+        max=5.0,
+    )
+
     # Lives on the shared "Binary" empty (one value for the whole system). No
     # update= callback needed: generate_nodes.add_binary_scale_driver puts a driver
     # on every object's radius/distance Math nodes reading this same property, so
@@ -985,21 +1264,80 @@ def register():
     bpy.types.Object.binaryScale = bpy.props.FloatProperty(
         name="Scale Binary",
         description="Scales the whole binary system (stellar radii + orbital separation) together, keeping them in proportion",
-        default=0.1,
+        default=0.01,
         min=0.0001,
         max=10.0,
+    )
+
+    # Also lives on the shared "Binary" empty, same one-slider-for-both-stars
+    # pattern as binaryScale above. No update= callback needed:
+    # generate_nodes._build_star_surface_shader_network puts a driver
+    # directly on each star's own glow Emission node reading this same
+    # property, so Blender's dependency graph propagates a change to both
+    # stars' materials automatically.
+    bpy.types.Object.starEmissionStrength = bpy.props.FloatProperty(
+        name="Emission Strength",
+        description="Strength of the star surface's glow Emission shader (shared by both stars)",
+        default=30.0,
+        min=0.0,
+        max=500.0,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts a driver directly on
+    # each M1/M2 label object's hide_viewport/hide_render reading this same
+    # property, so Blender's dependency graph propagates a change to both
+    # labels automatically. Ben: "make a toggle... to toggle the M1 and M2
+    # labels on and off."
+    bpy.types.Object.showStarLabels = bpy.props.BoolProperty(
+        name="Show M1/M2 Labels",
+        description="Show or hide the M1/M2 star name labels",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty. Multiplies on top of
+    # binaryScale rather than replacing it (both drive the same Transform
+    # node's Scale in generate_nodes.create_star_label) - so the "M1"/"M2"
+    # labels still shrink/grow proportionally with the whole system via
+    # binaryScale, and this just additionally scales them bigger/smaller
+    # relative to that. No update= callback needed, same dependency-graph
+    # propagation reasoning as binaryScale/starEmissionStrength above.
+    bpy.types.Object.starLabelScale = bpy.props.FloatProperty(
+        name="Label Scale",
+        description="Size of the M1/M2 star labels, relative to their default size (multiplies on top of Scale Binary)",
+        default=20.0,
+        min=0.0,
+        max=100.0,
     )
 
 def unregister():
     # Remove the properties first
     if hasattr(bpy.types.Scene, "Tulips3DSettingsUI"):
         del bpy.types.Scene.Tulips3DSettingsUI
+    if hasattr(bpy.types.Object, "showPotentialGrid"):
+        del bpy.types.Object.showPotentialGrid
+    if hasattr(bpy.types.Object, "showEquipotentialLines"):
+        del bpy.types.Object.showEquipotentialLines
+    if hasattr(bpy.types.Object, "showLPointMarkers"):
+        del bpy.types.Object.showLPointMarkers
+    if hasattr(bpy.types.Object, "showRocheLobeDroplets"):
+        del bpy.types.Object.showRocheLobeDroplets
     if hasattr(bpy.types.Object, "rochelobeTransparency"):
         del bpy.types.Object.rochelobeTransparency
     if hasattr(bpy.types.Object, "rochelobeThickness"):
         del bpy.types.Object.rochelobeThickness
+    if hasattr(bpy.types.Object, "lPointMarkerScale"):
+        del bpy.types.Object.lPointMarkerScale
+    if hasattr(bpy.types.Object, "massTransferThickness"):
+        del bpy.types.Object.massTransferThickness
     if hasattr(bpy.types.Object, "binaryScale"):
         del bpy.types.Object.binaryScale
+    if hasattr(bpy.types.Object, "starEmissionStrength"):
+        del bpy.types.Object.starEmissionStrength
+    if hasattr(bpy.types.Object, "showStarLabels"):
+        del bpy.types.Object.showStarLabels
+    if hasattr(bpy.types.Object, "starLabelScale"):
+        del bpy.types.Object.starLabelScale
 
     for cls in reversed(classes):
         try:
