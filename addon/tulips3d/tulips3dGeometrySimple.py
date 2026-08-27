@@ -633,6 +633,89 @@ def make_mass_transfer_stream_mesh(ob_name, n_segments=24, n_sides=16, r_min=0.1
 
 
 # ######################################################
+# Rotation-rate arrow above a star (Ben: "visualise the rotation of the
+# stars by showing the rotation vector above them... make the arrow longer
+# if the rotation is faster")
+# ######################################################
+def make_rotation_arrow_mesh(ob_name, shaft_radius=0.12, head_radius=0.28, \
+                            head_length_frac=0.3, n_sides=12):
+    '''Builds a REST-shape arrow along the local +Z axis, from z=0 (base,
+    positioned at the star's own surface by the geometry-nodes deformation)
+    to z=1 (tip) - a plain cylinder shaft (0 to 1-head_length_frac) capped
+    by a cone head (1-head_length_frac to 1, tapering to a point). Unlike
+    make_mass_transfer_stream_mesh's tube (which is only ever stretched
+    along X, never the OTHER two axes, since it always spans between two
+    fixed endpoints), this arrow's rest length is exactly 1.0 so a plain
+    Transform Scale-Z directly encodes "how fast is this star rotating
+    right now" (see generate_nodes.add_geo_nodes_rotation_arrow) - Scale-X/
+    Scale-Y instead set a fixed visual thickness, independent of that
+    per-frame length.
+
+    The rotation AXIS itself is not something MESA's 1D shellular-rotation
+    model tracks in 3D (it assumes rigid rotation about a single symmetry
+    axis, not an orientation) - by project convention this axis is taken to
+    be the vertical Z axis (perpendicular to the orbital plane, the natural
+    choice for a tidally-locked/synchronized binary, where the spin axis
+    and orbital axis coincide), matching every other "above the star"
+    object here (M1/M2 labels, frame display) already using +Z as "up".'''
+    delete_existing_object(ob_name)
+
+    shaft_top = 1.0 - head_length_frac
+
+    verts = []
+    # Base ring (z=0) and shaft-top ring (z=shaft_top), both at shaft_radius
+    for z in (0.0, shaft_top):
+        for j in range(n_sides):
+            angle = 2. * math.pi * j / n_sides
+            verts.append((shaft_radius * math.cos(angle), shaft_radius * math.sin(angle), z))
+    # Head base ring (z=shaft_top), at head_radius - a separate ring at the
+    # SAME height as the shaft top, so the shaft-to-head transition is a flat
+    # flared step (an arrowhead "shoulder"), not a smooth taper.
+    for j in range(n_sides):
+        angle = 2. * math.pi * j / n_sides
+        verts.append((head_radius * math.cos(angle), head_radius * math.sin(angle), shaft_top))
+    # Tip (single vertex, z=1)
+    tip_index = len(verts)
+    verts.append((0.0, 0.0, 1.0))
+
+    def ring_idx(ring, j):
+        return ring * n_sides + (j % n_sides)
+
+    faces = []
+    # Shaft wall (ring 0 -> ring 1)
+    for j in range(n_sides):
+        a, b = ring_idx(0, j), ring_idx(0, j + 1)
+        c, d = ring_idx(1, j + 1), ring_idx(1, j)
+        faces.append((a, b, c, d))
+    # Base cap (ring 0), fan from the center - approximated with a simple
+    # n-gon face (Blender ngons render fine for a small regular polygon).
+    faces.append(tuple(ring_idx(0, j) for j in reversed(range(n_sides))))
+    # Head shoulder (flat annulus between shaft-top ring 1 and head-base ring 2)
+    for j in range(n_sides):
+        a, b = ring_idx(1, j), ring_idx(1, j + 1)
+        c, d = ring_idx(2, j + 1), ring_idx(2, j)
+        faces.append((a, b, c, d))
+    # Cone (head-base ring 2 -> tip)
+    for j in range(n_sides):
+        a, b = ring_idx(2, j), ring_idx(2, j + 1)
+        faces.append((a, b, tip_index))
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    bpy.ops.object.shade_smooth()
+
+    return ob
+
+
+# ######################################################
 # Make star outside
 # ######################################################
 # Usage:

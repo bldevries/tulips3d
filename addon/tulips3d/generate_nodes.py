@@ -2,6 +2,7 @@
 import bpy
 import math
 import os
+import numpy as np
 
 
 # ######################################################
@@ -15,6 +16,110 @@ import os
 # SINGLE STAR PROFILE MATERIAL AND GEO NODES
 # ######################################################
 # ######################################################
+
+# ######################################################
+# Driver helper: rotate the whole binary system around the CM (world
+# origin) over time (Ben: "let the two stars rotate around the CM...
+# rotating the whole binary system around the origin"). Speed is an
+# artist-controlled rate (rotations per Time Index step), MODULATED by the
+# real relative orbital angular velocity (Ben's own design, after a first,
+# fully-physical cumulative-phase version was found to accumulate BILLIONS
+# of real orbits across the star's own early, widely-time-spaced frames -
+# numerically fine, but visually useless: animating through those frames
+# would blur through all of that in one small Time Index step). Not tied
+# to real elapsed time at all any more - see
+# DataPrepTulips3D.mesa_data_interp's "omega_orb" (now a plain per-frame
+# instantaneous rate, NOT integrated over real seconds).
+# ######################################################
+def tulips3d_orbital_rotation_lookup(obj_name, t, rotations_per_step):
+    '''Registered in bpy.app.driver_namespace (see register()/unregister())
+    so a SCRIPTED driver expression can call it by name. Computes the
+    accumulated rotation (radians) at time index t: at each whole Time
+    Index step, the system advances by
+    `rotations_per_step * 2*pi * (that step's own normalized orbital rate)`
+    - so the ARTIST sets the overall pace (rotations per step, not tied to
+    real years/seconds at all), while the relative SPEED still tracks the
+    true orbital motion (faster where the real period is shorter, e.g.
+    once significant mass transfer has shrunk the orbit). Trapezoidal
+    accumulation between whole steps, then linearly interpolated for
+    fractional t - same pixel/step-centered interpolation idea as every
+    other per-frame lookup in this file, just computed fresh in Python
+    here (cheap - at most ~1000 elements) instead of via a baked texture,
+    since it also depends on the LIVE rotations_per_step slider, which a
+    texture baked once at data-prep time could never reflect.
+
+    Looks up the per-frame normalized ([0,1], its own run's max = 1) rate
+    array baked as a custom ID-property list on the named object (see
+    add_orbital_rotation_driver's docstring for why this needs a real
+    array + accumulation rather than a single linear driver expression).
+    Returns 0.0 if the object or its rate array isn't found (defensive -
+    should not normally happen, since the driver that calls this is only
+    ever added alongside the array).'''
+    obj = bpy.data.objects.get(obj_name)
+    if obj is None or "binaryOmegaOrbNormalized" not in obj.keys():
+        return 0.0
+    arr = obj["binaryOmegaOrbNormalized"]
+    n = len(arr)
+    if n < 2:
+        return 0.0
+    arr = np.array(arr)
+    increments = rotations_per_step * 2. * np.pi * 0.5 * (arr[1:] + arr[:-1])
+    cum = np.concatenate([[0.], np.cumsum(increments)])
+    return float(np.interp(t, np.arange(n), cum))
+
+
+def add_orbital_rotation_driver(obj):
+    '''Adds a driver to obj's own rotation_euler Z axis, spinning the WHOLE
+    binary system around the CM (obj sits at the world origin) as time
+    index advances, at a rate that's artist-controlled overall
+    (obj.rotationSpeed, rotations per Time Index step) but modulated by the
+    true relative orbital angular velocity (see
+    tulips3d_orbital_rotation_lookup's docstring for why it's not simply
+    the real physical rate). Rotating obj ITSELF (rather than each child
+    individually) is what makes "the whole system rotate together" free of
+    extra work - every star, Roche lobe, label, marker, arrow etc. is
+    positioned in LOCAL space relative to obj (X offset from r1/r2, Z
+    offset for labels/arrows), so they all get carried around rigidly by
+    this one parent rotation. Rotation is around Z (this project's fixed
+    "orbital-plane-normal" convention, same axis the rotation arrows point
+    along - the orbital plane is the local XY plane by construction, since
+    the two stars sit along local X).
+
+    Caller must first set obj["binaryOmegaOrbNormalized"] =
+    list(omega_orb_array / omega_orb_array.max()) (a plain Python list of
+    floats in [0,1], not a numpy array - ID properties can't store those
+    directly) before calling this. Toggled by obj.rotateAroundCM (Ben:
+    default off, "system oriented as it is now, along the x axis") - a
+    plain per-frame texture sample can't be read by an object-transform
+    driver at all (same "drivers can't sample an animated image texture"
+    limitation as the mass-transfer stream/rotation arrows - see their
+    docstrings), but unlike those, this value only needs to reach a plain
+    OBJECT PROPERTY (rotation_euler), not a geometry-nodes/material node
+    tree - so instead of a stored-attribute detour, the whole rate array is
+    stored directly as a custom ID-property list on obj and read back via
+    a SCRIPTED driver calling tulips3d_orbital_rotation_lookup (registered
+    in bpy.app.driver_namespace) - the standard Blender technique for "a
+    driver needs more than a single linear expression of its input
+    variables can express".'''
+    dr = obj.driver_add("rotation_euler", 2).driver
+    dr.type = 'SCRIPTED'
+    var_t = dr.variables.new()
+    var_t.name = "time_index"
+    var_t.targets[0].id_type = 'OBJECT'
+    var_t.targets[0].id = obj
+    var_t.targets[0].data_path = "timeIndex"
+    var_rate = dr.variables.new()
+    var_rate.name = "rate"
+    var_rate.targets[0].id_type = 'OBJECT'
+    var_rate.targets[0].id = obj
+    var_rate.targets[0].data_path = "rotationSpeed"
+    var_r = dr.variables.new()
+    var_r.name = "rotate"
+    var_r.targets[0].id_type = 'OBJECT'
+    var_r.targets[0].id = obj
+    var_r.targets[0].data_path = "rotateAroundCM"
+    dr.expression = f"tulips3d_orbital_rotation_lookup('{obj.name}', time_index, rate) if rotate else 0.0"
+
 
 # ######################################################
 # Driver helper: lets one shared property (binaryScale, on the "Binary" empty)
@@ -75,6 +180,7 @@ def add_visibility_toggle_driver(obj, source_obj, prop_name):
         var.targets[0].id = source_obj
         var.targets[0].data_path = prop_name
         dr.expression = "not show"
+
 
 # ######################################################
 # Geometry nodes to add to the profile pies and outer
@@ -1703,6 +1809,278 @@ def create_material_mass_transfer_stream(name, color=(0.75, 0.92, 1.0, 1.0), str
     return mat
 
 # ######################################################
+# Rotation-rate arrow above a star (Ben: "if there is rotation of the
+# stars, visualise the rotation of the stars by showing the rotation
+# vector above them... make the arrow longer if the rotation is faster")
+# ######################################################
+def add_geo_nodes_rotation_arrow(obj, \
+                    omega_texture_path, omega_texture_max_value, omega_reference_max, \
+                    radius_texture_path, radius_texture_max_value, \
+                    distance_texture_path=None, distance_texture_max_value=1.0, distance_sign=1.0, \
+                    nr_of_files=498, z_margin=0.3, \
+                    length_at_reference_max=2.5, thickness_frac=0.12, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    arrow_scale_source_obj=None):
+    '''Positions a make_rotation_arrow_mesh (rest length 1.0, along local
+    +Z) just above a star's own CURRENT surface, pointing straight up
+    (+Z - see that function's docstring for why: MESA's 1D rotation model
+    has no 3D orientation, so +Z/perpendicular-to-the-orbital-plane is the
+    project-wide convention for "the spin axis", matching every other
+    "above the star" object here).
+
+    Position: X = the star's own orbital offset (same distance_texture_path/
+    distance_sign/max_value convention as add_geo_nodes_profile/
+    create_star_label - pass None for a standalone single star with no
+    orbital offset, leaving X=0); Z = the star's own CURRENT radius
+    (radius_texture_path, e.g. "Rmax_Rsun") plus a fixed margin so the
+    arrow's base sits just above the photosphere rather than intersecting
+    it, same z_margin idiom as create_star_label. Both are absolute-
+    position (Translation) quantities, so base_mesh_radius is folded in
+    explicitly, same reasoning as every other Translation-mode function
+    in this file.
+
+    Length (Scale-Z): sampled per-frame from omega_texture_path (this
+    star's own baked "omega_surf" scalar texture, raw normalized [0,1] to
+    ITS OWN max). Two candidate length fractions are computed and switched
+    between via "rotationArrowRelativeScale" (a sidebar-toggleable boolean,
+    same GeometryNodeSwitch+driver pattern add_geo_nodes_profile's own
+    "useRsunRadialCoordinate" toggle uses): RELATIVE (default) uses the
+    raw [0,1]-to-its-own-max value directly, so this star's arrow always
+    spans its own full visible range; SHARED/PHYSICAL reconstructs
+    physical rad/s (* omega_texture_max_value) and renormalizes against
+    omega_reference_max (a plain Python float, NOT read from a texture -
+    the actual max surface omega across BOTH stars in a binary, or just
+    this star's own max for a standalone single star, computed once by the
+    caller), so both stars' arrows sit on one shared physical scale,
+    directly comparable to each other at the cost of a much-slower star's
+    arrow being hard to see (real binaries can differ by many orders of
+    magnitude here - e.g. a tidally-locked donor vs. an accretor spun up
+    by accreted high-angular-momentum material). This is why the length is
+    a direct node LINK (sampled-texture -> Math -> Transform Scale-Z), not
+    a driver - drivers cannot sample an animated image texture (same
+    reasoning as the mass-transfer stream's opacity, see its docstring),
+    and unlike that stream's opacity (which has to reach a separate
+    MATERIAL node tree via a stored attribute), the arrow's length only
+    needs to reach a GEOMETRY NODES Transform input in the SAME node
+    group, so no stored-attribute detour is needed at all - a plain link
+    suffices.
+
+    Thickness (Scale-X/Scale-Y): a fixed fraction of base_mesh_radius
+    (thickness_frac), independent of the per-frame length - a driven
+    CONSTANT (not sampled), same pattern as add_geo_nodes_l1_marker's
+    marker_scale_node.
+
+    arrow_scale_source_obj (the shared "Binary"/star-pie-root empty): if
+    given, both length_at_reference_max and thickness_frac get an
+    additional rotationArrowScale driver variable multiplied in on top of
+    binaryScale (same combined two-variable-driver shape as
+    add_geo_nodes_l1_marker's lPointMarkerScale) - lets one sidebar slider
+    resize the whole arrow (thickness AND its omega-driven length ceiling
+    together), independent of the rest of the system. thickness_frac ALSO
+    gets a second, independent "rotationArrowThickness" driver variable
+    (Ben: "make the arrow fatter/wider besides scale it") - a separate
+    slider that widens/narrows the arrow's girth on its own, without
+    affecting length or the overall rotationArrowScale.'''
+    node_group_name = "NodeGroup"
+    node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
+
+    mod_name = "mod_RotationArrow"
+    geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
+    geom_mod.node_group = node_group
+
+    node_group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+
+    input_node = node_group.nodes.new('NodeGroupInput')
+    input_node.location = (-1400, 0)
+    output_node = node_group.nodes.new('NodeGroupOutput')
+    output_node.location = (1000, 0)
+
+    # Shared pixel-centered frame->Vector.X, reused for every scalar sample
+    # below (same convention as add_geo_nodes_l1_marker/mass_transfer_stream).
+    frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
+    frame_input_vector_node.location = (-1400, -200)
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
+
+    scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
+    scale_frame_vector_node.operation = "SCALE"
+    scale_frame_vector_node.location = (-1200, -200)
+    scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
+    node_group.links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
+    frame_vec = scale_frame_vector_node.outputs[0]
+
+    # --- X: orbital offset (0 if standalone, no distance texture) ---
+    x_socket = None
+    if distance_texture_path is not None:
+        dist_raw = _sample_scalar_texture(node_group, frame_vec, distance_texture_path, -900, 300)
+        x_math = node_group.nodes.new('ShaderNodeMath')
+        x_math.operation = 'MULTIPLY'
+        x_math.location = (-700, 300)
+        x_math.inputs[1].default_value = distance_sign * distance_texture_max_value * base_mesh_radius
+        if binary_scale_source_obj is not None:
+            add_binary_scale_driver(x_math.inputs[1], distance_texture_max_value * base_mesh_radius, \
+                                     binary_scale_source_obj, sign=distance_sign)
+        node_group.links.new(dist_raw, x_math.inputs[0])
+        x_socket = x_math.outputs[0]
+
+    # --- Z: current stellar radius + fixed margin above the surface ---
+    radius_raw = _sample_scalar_texture(node_group, frame_vec, radius_texture_path, -900, 0)
+    radius_math = node_group.nodes.new('ShaderNodeMath')
+    radius_math.operation = 'MULTIPLY'
+    radius_math.location = (-700, 0)
+    radius_math.inputs[1].default_value = radius_texture_max_value * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(radius_math.inputs[1], radius_texture_max_value * base_mesh_radius, \
+                                 binary_scale_source_obj)
+    node_group.links.new(radius_raw, radius_math.inputs[0])
+
+    z_margin_math = node_group.nodes.new('ShaderNodeMath')
+    z_margin_math.operation = 'MULTIPLY'
+    z_margin_math.location = (-700, -150)
+    # No field input - inputs[0] stays 1.0, so the output is just inputs[1]
+    # (possibly driver-overridden), a flat constant added on top of the
+    # per-frame-varying radius - same trick create_star_label's own
+    # z_margin_math uses.
+    z_margin_math.inputs[0].default_value = 1.0
+    z_margin_math.inputs[1].default_value = base_mesh_radius * z_margin
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(z_margin_math.inputs[1], base_mesh_radius * z_margin, binary_scale_source_obj)
+
+    z_total = node_group.nodes.new('ShaderNodeMath')
+    z_total.operation = 'ADD'
+    z_total.location = (-500, -75)
+    node_group.links.new(radius_math.outputs[0], z_total.inputs[0])
+    node_group.links.new(z_margin_math.outputs[0], z_total.inputs[1])
+
+    translation_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    translation_combine.location = (-300, 200)
+    if x_socket is not None:
+        node_group.links.new(x_socket, translation_combine.inputs[0])
+    node_group.links.new(z_total.outputs[0], translation_combine.inputs[2])
+
+    # --- Scale-Z: this star's own surface omega, sampled per-frame. Two
+    # candidate length fractions, switched by "rotationArrowRelativeScale"
+    # (Ben: two stars in a real binary can differ by many orders of
+    # magnitude - e.g. a tidally-locked donor vs. an accretor spun way up by
+    # accreted high-angular-momentum material - so a single shared physical
+    # scale can leave the slower star's arrow permanently near-invisible.
+    # Made a toggle rather than picking one, same GeometryNodeSwitch+driver
+    # pattern add_geo_nodes_profile already uses for
+    # "useRsunRadialCoordinate" - see that function):
+    #   RELATIVE (True, default): omega_raw itself - already normalized to
+    #     THIS star's own [min,max] by save_to_texture's plain max-
+    #     normalization, so this star's arrow always spans its own full
+    #     visible range regardless of its absolute magnitude.
+    #   SHARED/PHYSICAL (False): omega_raw reconstructed to physical rad/s
+    #     (* omega_texture_max_value) then renormalized against
+    #     omega_reference_max (the larger of the two stars' own max, a
+    #     plain Python float the caller computes once from both stars'
+    #     raw arrays - NOT a texture) - so arrow length is on one shared,
+    #     physically meaningful scale, directly comparable between the two
+    #     stars at any moment (at the cost of the slower star's arrow being
+    #     hard to see when the two stars' rates differ hugely).
+    omega_raw = _sample_scalar_texture(node_group, frame_vec, omega_texture_path, -900, -400)
+
+    omega_phys_math = node_group.nodes.new('ShaderNodeMath')
+    omega_phys_math.operation = 'MULTIPLY'
+    omega_phys_math.location = (-700, -450)
+    omega_phys_math.inputs[1].default_value = omega_texture_max_value
+    node_group.links.new(omega_raw, omega_phys_math.inputs[0])
+
+    omega_norm_math = node_group.nodes.new('ShaderNodeMath')
+    omega_norm_math.operation = 'DIVIDE'
+    omega_norm_math.use_clamp = True
+    omega_norm_math.location = (-500, -450)
+    omega_norm_math.inputs[1].default_value = omega_reference_max if omega_reference_max else 1.0
+    node_group.links.new(omega_phys_math.outputs[0], omega_norm_math.inputs[0])
+
+    length_switch_node = node_group.nodes.new("GeometryNodeSwitch")
+    length_switch_node.input_type = 'FLOAT'
+    length_switch_node.location = (-300, -400)
+    if arrow_scale_source_obj is not None:
+        dr_switch = length_switch_node.inputs['Switch'].driver_add("default_value").driver
+        var_mode = dr_switch.variables.new()
+        var_mode.name = "mode"
+        var_mode.targets[0].id_type = 'OBJECT'
+        var_mode.targets[0].id = arrow_scale_source_obj
+        var_mode.targets[0].data_path = "rotationArrowRelativeScale"
+        dr_switch.expression = "mode"
+    # True -> relative (this star's own [0,1] range), False -> shared/physical
+    node_group.links.new(omega_raw, length_switch_node.inputs['True'])
+    node_group.links.new(omega_norm_math.outputs[0], length_switch_node.inputs['False'])
+
+    arrow_len_math = node_group.nodes.new('ShaderNodeMath')
+    arrow_len_math.operation = 'MULTIPLY'
+    arrow_len_math.location = (-100, -400)
+    arrow_len_math.inputs[1].default_value = base_mesh_radius * length_at_reference_max
+    if arrow_scale_source_obj is not None and binary_scale_source_obj is not None:
+        dr = arrow_len_math.inputs[1].driver_add("default_value").driver
+        var_arrow = dr.variables.new()
+        var_arrow.name = "arrow_scale"
+        var_arrow.targets[0].id = arrow_scale_source_obj
+        var_arrow.targets[0].data_path = "rotationArrowScale"
+        var_scale = dr.variables.new()
+        var_scale.name = "scale"
+        var_scale.targets[0].id = binary_scale_source_obj
+        var_scale.targets[0].data_path = "binaryScale"
+        dr.expression = f"{base_mesh_radius * length_at_reference_max} * arrow_scale * scale"
+    elif binary_scale_source_obj is not None:
+        add_binary_scale_driver(arrow_len_math.inputs[1], base_mesh_radius * length_at_reference_max, \
+                                 binary_scale_source_obj)
+    node_group.links.new(length_switch_node.outputs[0], arrow_len_math.inputs[0])
+
+    # --- Scale-X/Scale-Y: fixed thickness, same combined-driver shape as
+    # length above, PLUS an independent "rotationArrowThickness" multiplier
+    # (Ben: "make the arrow fatter/wider besides scale it") - so thickness
+    # can be adjusted on its own without changing how long the arrow gets,
+    # on top of (not instead of) rotationArrowScale/binaryScale, which still
+    # resize the arrow as a whole (thickness AND length ceiling together).
+    scale_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    scale_combine.location = (-100, -100)
+    for i in (0, 1):
+        scale_combine.inputs[i].default_value = base_mesh_radius * thickness_frac
+        if arrow_scale_source_obj is not None and binary_scale_source_obj is not None:
+            dr2 = scale_combine.inputs[i].driver_add("default_value").driver
+            var_arrow2 = dr2.variables.new()
+            var_arrow2.name = "arrow_scale"
+            var_arrow2.targets[0].id = arrow_scale_source_obj
+            var_arrow2.targets[0].data_path = "rotationArrowScale"
+            var_thick = dr2.variables.new()
+            var_thick.name = "thickness"
+            var_thick.targets[0].id = arrow_scale_source_obj
+            var_thick.targets[0].data_path = "rotationArrowThickness"
+            var_scale2 = dr2.variables.new()
+            var_scale2.name = "scale"
+            var_scale2.targets[0].id = binary_scale_source_obj
+            var_scale2.targets[0].data_path = "binaryScale"
+            dr2.expression = f"{base_mesh_radius * thickness_frac} * arrow_scale * thickness * scale"
+        elif binary_scale_source_obj is not None:
+            add_binary_scale_driver(scale_combine.inputs[i], base_mesh_radius * thickness_frac, binary_scale_source_obj)
+    node_group.links.new(arrow_len_math.outputs[0], scale_combine.inputs[2])
+
+    transform_node = node_group.nodes.new('GeometryNodeTransform')
+    transform_node.location = (200, 0)
+    node_group.links.new(input_node.outputs[0], transform_node.inputs[0])
+    node_group.links.new(translation_combine.outputs[0], transform_node.inputs['Translation'])
+    node_group.links.new(scale_combine.outputs[0], transform_node.inputs['Scale'])
+    node_group.links.new(transform_node.outputs[0], output_node.inputs[0])
+
+def create_material_rotation_arrow(name, color=(1.0, 0.5, 0.85, 1.0), strength=3.0):
+    '''Simple fixed-color emissive material, same construction as the L1/L2/L3
+    marker materials (a plain, un-animated color - the arrow's LENGTH already
+    carries all the per-frame information, no need to also color-code it).'''
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    mat.node_tree.nodes.clear()
+    emission = mat.node_tree.nodes.new("ShaderNodeEmission")
+    emission.inputs[0].default_value = color
+    emission.inputs[1].default_value = strength
+    output = mat.node_tree.nodes.new("ShaderNodeOutputMaterial")
+    mat.node_tree.links.new(emission.outputs[0], output.inputs[0])
+    return mat
+
+# ######################################################
 # Prototype: the full Roche potential "landscape" (height-field surface)
 # ######################################################
 def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max_value, \
@@ -2386,7 +2764,8 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
     links.new(set_position.outputs[0], output_node.inputs[0])
 
 
-def add_wireframe_modifier(ob, thickness=1.0, binary_scale_source_obj=None, base_thickness=1.0):
+def add_wireframe_modifier(ob, thickness=1.0, binary_scale_source_obj=None, base_thickness=1.0, \
+                    material_offset=0, use_replace_source_obj=None, use_replace_prop_name=None):
     '''Adds a Wireframe modifier (converts the mesh's edges into actual thin
     tube geometry) after the geometry-nodes modifier already on ob, so it
     picks up the height-displaced shape rather than the flat rest grid. This
@@ -2395,10 +2774,27 @@ def add_wireframe_modifier(ob, thickness=1.0, binary_scale_source_obj=None, base
     thickness is in absolute Blender units; if binary_scale_source_obj is
     given, thickness instead tracks base_thickness*binaryScale via a driver
     (same pattern as add_binary_scale_driver), so the wire stays visually
-    proportional as the whole system is scaled.'''
+    proportional as the whole system is scaled.
+
+    material_offset: Blender's own Wireframe-modifier property for exactly
+    this situation - shifts which material SLOT the newly-generated wire
+    geometry uses (index = original face's material index + this offset),
+    independent of whatever material the original faces themselves keep
+    using. Pass 1 (with a second material slot appended to ob) to give the
+    wire overlay a distinct look from the original surface.
+
+    use_replace_source_obj/use_replace_prop_name (Ben: "show also the
+    wireframe over the solid color" - i.e. toggle whether the wire tubes
+    REPLACE the original faces (True, "wireframe" look) or are ADDED
+    alongside them (False, "solid + wire overlay" look), rather than
+    toggling the whole modifier on/off): if given, use_replace itself gets
+    a live driver reading use_replace_source_obj.<use_replace_prop_name>
+    (a BoolProperty, True=replace/wireframe-only) - the modifier itself
+    stays permanently enabled either way.'''
     mod = ob.modifiers.new(name="mod_Wireframe", type='WIREFRAME')
     mod.thickness = thickness
-    mod.use_replace = True  # replace the original faces with wire geometry, not add wire on top
+    mod.material_offset = material_offset
+    mod.use_replace = True  # default (no driver): replace - matches the original wireframe-only look
     if binary_scale_source_obj is not None:
         fcurve = mod.driver_add("thickness")
         dr = fcurve.driver
@@ -2407,6 +2803,14 @@ def add_wireframe_modifier(ob, thickness=1.0, binary_scale_source_obj=None, base
         var.targets[0].id = binary_scale_source_obj
         var.targets[0].data_path = "binaryScale"
         dr.expression = f"{base_thickness} * binaryScale"
+    if use_replace_source_obj is not None and use_replace_prop_name is not None:
+        dr2 = mod.driver_add("use_replace").driver
+        var2 = dr2.variables.new()
+        var2.name = "wireframe"
+        var2.targets[0].id_type = 'OBJECT'
+        var2.targets[0].id = use_replace_source_obj
+        var2.targets[0].data_path = use_replace_prop_name
+        dr2.expression = "wireframe"
     return mod
 
 
@@ -2458,10 +2862,17 @@ def add_skin_modifier(ob, radius=0.15, binary_scale_source_obj=None, base_thickn
     return mod
 
 
-def create_material_wireframe(name, color=(0.3, 0.7, 1.0, 1.0), strength=2.0):
+def create_material_wireframe(name, color=(0.3, 0.7, 1.0, 1.0), strength=2.0, transparency=0.0):
     '''Simple flat/bright emission material for wireframe-rendered prototype
     geometry (e.g. the Roche potential surface) - no vertex-color/texture
-    input needed, since the shape itself (not a data overlay) is the point.'''
+    input needed, since the shape itself (not a data overlay) is the point.
+
+    transparency (0.0, the default - matches every original call site
+    unchanged): a plain Emission shader, fully opaque. >0.0 additionally
+    mixes in a Transparent BSDF at that FIXED Fac (e.g. for a solid,
+    semi-transparent surface look - see the potential surface's own solid-
+    mode material, material_offset'd against a separate opaque wireframe-
+    look material slot for the overlay - add_wireframe_modifier).'''
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
@@ -2473,10 +2884,24 @@ def create_material_wireframe(name, color=(0.3, 0.7, 1.0, 1.0), strength=2.0):
     node_emission.inputs[1].default_value = strength
     node_emission.location = -200, 0
 
-    node_output = nodes.new(type='ShaderNodeOutputMaterial')
-    node_output.location = 100, 0
+    if transparency > 0.0:
+        mat.blend_method = 'BLEND'
+        mat.show_transparent_back = False
+        node_trans = nodes.new(type='ShaderNodeBsdfTransparent')
+        node_trans.location = -200, -150
+        node_mix = nodes.new(type='ShaderNodeMixShader')
+        node_mix.location = 100, 0
+        node_mix.inputs[0].default_value = transparency
+        links.new(node_emission.outputs[0], node_mix.inputs[1])
+        links.new(node_trans.outputs[0], node_mix.inputs[2])
+        shader_output = node_mix.outputs[0]
+    else:
+        shader_output = node_emission.outputs[0]
 
-    links.new(node_emission.outputs[0], node_output.inputs[0])
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+    node_output.location = 350, 0
+
+    links.new(shader_output, node_output.inputs[0])
     return mat
 
 # ######################################################
@@ -2555,7 +2980,8 @@ def update_geo_nodes_profile_color(obj, data_texture_path):
 # Create material/shader for the outside shell of a pie
 # ######################################################
 def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparency=0.0, add_surface_detail=False, \
-                    emission_strength_source_obj=None, time_index_source_obj=None):
+                    emission_strength_source_obj=None, time_index_source_obj=None, surface_texture_path=None, \
+                    teff_toggle_source_obj=None):
     '''add_surface_detail=True builds the full "dynamic star surface" shader
     network via _build_star_surface_shader_network instead of the generic
     Emission+Transparent+Mix path below - see that function's docstring.
@@ -2571,7 +2997,20 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
     Emission node's Strength gets a driver reading it live, same
     one-shared-slider-for-both-stars pattern as binaryScale. If None (the
     single-star profile pie's own call site), the Emission node just keeps
-    its static default.'''
+    its static default.
+
+    surface_texture_path (only meaningful when add_surface_detail=True):
+    optional path to a real image (e.g. a sun photo) to use as the surface
+    detail pattern INSTEAD OF the default procedural noise/Voronoi network
+    - see _build_star_surface_shader_network's own handling. None/empty
+    (the default) keeps the existing purely-procedural look untouched -
+    Ben: "Dont remove what is [o]n the stars now, only use it if the
+    texture is not given."
+
+    teff_toggle_source_obj (only meaningful when add_surface_detail=True):
+    an object carrying a "useTeffColoring" BoolProperty - see
+    _build_star_surface_shader_network's own handling for the full
+    on/off behavior.'''
     mat = bpy.data.materials.new(name)
     mat.blend_method = 'BLEND' # Alpha Blend, Render polygon transparent, depending on alpha channel of the texture.
     mat.use_nodes = True
@@ -2590,7 +3029,9 @@ def create_material_pie_shell(name, color_attr_name="TeffAttribute", transparenc
     if add_surface_detail:
         _build_star_surface_shader_network(mat, node_ver_col.outputs[0], \
                     emission_strength_source_obj=emission_strength_source_obj, \
-                    time_index_source_obj=time_index_source_obj)
+                    time_index_source_obj=time_index_source_obj, \
+                    surface_texture_path=surface_texture_path, \
+                    teff_toggle_source_obj=teff_toggle_source_obj)
         return mat
 
     # Emission Shader
@@ -2641,33 +3082,15 @@ def _add_time_index_driver(rna_struct, data_path, source_obj, index=None, expres
     dr.expression = expression
     return dr
 
-def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength_source_obj=None, time_index_source_obj=None):
-    '''Builds the full star-surface shader (all the way to Material Output),
-    ported from Ben's hand-built example file
-    (examples/example_style_outside sphere_of_star.blend, material
-    "outer_shell_mat") - a noise+Voronoi cellular structure combined with a
-    fresnel-driven blend between a textured Principled BSDF and a flat "glow"
-    Emission layer. The example wired all of this up against a throwaway
-    random per-vertex test attribute ("test_surface_colors", generated by a
-    disposable geometry-nodes random-value node just for previewing the
-    look) - this is a straight structural port with every place that example
-    used that placeholder attribute now reading teff_color_socket
-    (TeffAttribute) instead, so the same look responds to the real per-frame
-    MESA Teff data. Every noise/Voronoi parameter, both contrast ramps, the
-    burn/linear-light combines and the fresnel/mix-shader blend are kept
-    exactly as authored there.
-
-    Unlike the old _add_surface_flare_detail (which returned a Color socket
-    for the caller to feed into its own Emission node), this function owns
-    the whole shader tree itself - the example's design fundamentally mixes
-    two whole shaders (Principled BSDF and Emission) via a Mix Shader, not
-    just a color, so it wires directly to Material Output and returns
-    nothing; create_material_pie_shell returns right after calling this.'''
-    nodes = mat.node_tree.nodes
-    links = mat.node_tree.links
-
-    # --- Two independent procedural masks, each contrast-boosted on its own ---
-
+def _build_procedural_star_surface_mask(nodes, links, time_index_source_obj=None):
+    '''Builds the default (no real image given) grayscale detail mask for
+    _build_star_surface_shader_network: a noise+Voronoi cellular structure,
+    ported unchanged from Ben's hand-built example file (see that
+    function's docstring for the full history) - factored out into its own
+    function so surface_texture_path's image-based alternative can cleanly
+    substitute for it without duplicating the rest of the shader network.
+    Returns the Color output socket to feed into the shared downstream
+    Teff-tinting chain (brightness_ramp onward).'''
     # Turbulent noise mask - Scale itself (not a W/4D dimension) drifts slowly
     # over time, per the example, giving a slow "zooming" evolution rather
     # than the pattern translating through space.
@@ -2732,6 +3155,109 @@ def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength
     links.new(noise_ramp.outputs['Color'], combined_mask.inputs['Color1'])
     links.new(voronoi_ramp.outputs['Color'], combined_mask.inputs['Color2'])
 
+    return combined_mask.outputs['Color']
+
+
+def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength_source_obj=None, \
+                    time_index_source_obj=None, surface_texture_path=None, teff_toggle_source_obj=None):
+    '''Builds the full star-surface shader (all the way to Material Output),
+    ported from Ben's hand-built example file
+    (examples/example_style_outside sphere_of_star.blend, material
+    "outer_shell_mat") - a noise+Voronoi cellular structure combined with a
+    fresnel-driven blend between a textured Principled BSDF and a flat "glow"
+    Emission layer. The example wired all of this up against a throwaway
+    random per-vertex test attribute ("test_surface_colors", generated by a
+    disposable geometry-nodes random-value node just for previewing the
+    look) - this is a straight structural port with every place that example
+    used that placeholder attribute now reading teff_color_socket
+    (TeffAttribute) instead, so the same look responds to the real per-frame
+    MESA Teff data. Every noise/Voronoi parameter, both contrast ramps, the
+    burn/linear-light combines and the fresnel/mix-shader blend are kept
+    exactly as authored there.
+
+    Unlike the old _add_surface_flare_detail (which returned a Color socket
+    for the caller to feed into its own Emission node), this function owns
+    the whole shader tree itself - the example's design fundamentally mixes
+    two whole shaders (Principled BSDF and Emission) via a Mix Shader, not
+    just a color, so it wires directly to Material Output and returns
+    nothing; create_material_pie_shell returns right after calling this.
+
+    surface_texture_path (Ben: "add a texture to the outside of the
+    stars, which is then altered to reflect the Teff color that is used
+    now as well"): if given AND it loads successfully, a real image (e.g.
+    a sun photo) SUBSTITUTES for the procedural noise+Voronoi mask below
+    as the source of combined_mask_output - sampled via the sphere's own
+    default UV unwrap (bpy.ops.mesh.primitive_uv_sphere_add already
+    generates one, so no extra unwrapping work is needed) and reduced to
+    grayscale luminance (ShaderNodeRGBToBW), so it feeds the EXACT SAME
+    downstream Teff-tinting chain (brightness_ramp -> multiply by Teff ->
+    saturate -> Principled/glow blend/emission-strength) the procedural
+    mask normally would - not an extra layer stacked on top of it. Left
+    None/empty (the default) or if the image fails to load, the existing
+    purely-procedural network is built exactly as before - Ben: "Dont
+    remove what is [o]n the stars now, only use it if the texture is not
+    given."
+
+    teff_toggle_source_obj (Ben: "add a toggle... that toggles the Teff
+    coloring on and off. When it is on it should be like it is now, when
+    it is off it should use the texture colors (if the texture is given,
+    with no texture, make the star orange when the toggle is off)"): an
+    object carrying a "useTeffColoring" BoolProperty (the shared "Binary"
+    empty) - if given, a MixRGB switches teff_color_socket itself (so
+    EVERY downstream use of it - the brightness-map tint AND the flat glow
+    layer - picks up the swap for free, no other code below needs to
+    change) between the real Teff color (Fac=1, "on", today's behavior)
+    and an "off" source: the SAME raw image's own sampled color (not the
+    grayscale-luminance version used for the mask - so the image's actual
+    hues show through) if surface_texture_path gave one, otherwise a flat
+    fixed orange constant. Live-driven (unlike surface_texture_path, which
+    is baked into the node tree once) so the sidebar toggle updates
+    immediately without rebuilding the material.'''
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    surface_img = load_texture(surface_texture_path) if surface_texture_path else None
+
+    if surface_img is not None:
+        # --- User-provided image texture, standing in for the procedural
+        # mask below (see docstring) ---
+        tex_coord = nodes.new(type='ShaderNodeTexCoord')
+        tex_coord.location = -900, 250
+        image_tex = nodes.new(type='ShaderNodeTexImage')
+        image_tex.location = -680, 250
+        image_tex.image = surface_img
+        links.new(tex_coord.outputs['UV'], image_tex.inputs['Vector'])
+
+        rgb_to_bw = nodes.new(type='ShaderNodeRGBToBW')
+        rgb_to_bw.location = -460, 250
+        links.new(image_tex.outputs['Color'], rgb_to_bw.inputs['Color'])
+
+        combined_mask_output = rgb_to_bw.outputs['Val']
+    else:
+        combined_mask_output = _build_procedural_star_surface_mask(nodes, links, time_index_source_obj)
+
+    # --- Teff-coloring on/off toggle (see docstring) - switches
+    # teff_color_socket itself, so every downstream use of it below picks
+    # up the swap automatically without further changes. ---
+    color_toggle = nodes.new(type='ShaderNodeMixRGB')
+    color_toggle.location = -460, -450
+    color_toggle.blend_type = 'MIX'
+    color_toggle.inputs['Fac'].default_value = 1.0  # default (no driver): Teff on, today's behavior
+    if surface_img is not None:
+        links.new(image_tex.outputs['Color'], color_toggle.inputs['Color1'])
+    else:
+        color_toggle.inputs['Color1'].default_value = (1.0, 0.4, 0.05, 1.0)  # flat orange fallback
+    links.new(teff_color_socket, color_toggle.inputs['Color2'])
+    if teff_toggle_source_obj is not None:
+        dr = color_toggle.inputs['Fac'].driver_add("default_value").driver
+        var = dr.variables.new()
+        var.name = "use_teff"
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = teff_toggle_source_obj
+        var.targets[0].data_path = "useTeffColoring"
+        dr.expression = "use_teff"
+    teff_color_socket = color_toggle.outputs['Color']
+
     # --- Turn the combined grayscale mask into a Teff-colored brightness map ---
     # The example fed this mask into a hardcoded dark-red -> red -> orange
     # ColorRamp for its color, independent of any real star data. Swapped
@@ -2759,7 +3285,7 @@ def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength
     el.color = (0.65, 0.65, 0.65, 1.0)
     brightness_ramp.color_ramp.elements[2].position = 0.839
     brightness_ramp.color_ramp.elements[2].color = (1.2, 1.2, 1.2, 1.0)
-    links.new(combined_mask.outputs['Color'], brightness_ramp.inputs['Fac'])
+    links.new(combined_mask_output, brightness_ramp.inputs['Fac'])
 
     teff_surface_color = nodes.new(type='ShaderNodeMixRGB')
     teff_surface_color.location = 150, -180
@@ -2789,7 +3315,7 @@ def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength
     emission_strength.location = -100, 150
     emission_strength.operation = 'MULTIPLY'
     emission_strength.inputs[1].default_value = 1.8
-    links.new(combined_mask.outputs['Color'], emission_strength.inputs[0])
+    links.new(combined_mask_output, emission_strength.inputs[0])
 
     # --- Textured surface shader ---
     principled = nodes.new(type='ShaderNodeBsdfPrincipled')
@@ -2854,7 +3380,7 @@ def _build_star_surface_shader_network(mat, teff_color_socket, emission_strength
     blend_factor.use_clamp = True
     blend_factor.inputs['Fac'].default_value = 0.6725
     links.new(facing_ramp.outputs['Color'], blend_factor.inputs['Color1'])
-    links.new(combined_mask.outputs['Color'], blend_factor.inputs['Color2'])
+    links.new(combined_mask_output, blend_factor.inputs['Color2'])
 
     mix_shader = nodes.new(type='ShaderNodeMixShader')
     mix_shader.location = 900, 550
@@ -3114,7 +3640,7 @@ def create_text_display_material(name):
 # ######################################################
 def create_star_label(name, text, radius_texture_path, radius_texture_max_value, \
                     distance_texture_path, distance_texture_max_value, distance_sign, \
-                    nr_of_files=498, text_size=1.0, text_scale=0.3, z_margin=0.3, \
+                    nr_of_files=498, text_size=1.0, text_scale=0.3, z_margin=0.3, x_offset=0.0, \
                     binary_scale_source_obj=None, base_mesh_radius=1.0):
     img_radius = load_texture(radius_texture_path)
     img_dist = load_texture(distance_texture_path)
@@ -3209,6 +3735,27 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
         add_binary_scale_driver(scale_dist_math.inputs[1], distance_texture_max_value * base_mesh_radius, \
                     binary_scale_source_obj, sign=distance_sign)
 
+    # A small, fixed sideways nudge on top of the star's own X position
+    # (Ben: "shift the M1 and M2 labels slightly to the right such that
+    # they do not overlap with the rotation vector of each star" - the
+    # rotation arrow sits directly above the star at its own exact X, same
+    # as this label's own default position, hence the overlap). Same flat
+    # "MULTIPLY-by-1" constant trick as z_margin_math below, always a
+    # positive world-space +X push regardless of distance_sign (both M1
+    # and M2 shift the same physical direction, matching "to the right"
+    # read literally rather than "away from center").
+    x_offset_math = nodes.new('ShaderNodeMath')
+    x_offset_math.operation = 'MULTIPLY'
+    x_offset_math.location = (-400, -200)
+    x_offset_math.inputs[0].default_value = 1.0
+    x_offset_math.inputs[1].default_value = base_mesh_radius * x_offset
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(x_offset_math.inputs[1], base_mesh_radius * x_offset, binary_scale_source_obj)
+
+    x_total = nodes.new('ShaderNodeMath')
+    x_total.operation = 'ADD'
+    x_total.location = (-200, -250)
+
     # --- Radius (Z height above the star's CURRENT surface) + fixed margin ---
     radius_image_input = nodes.new("GeometryNodeInputImage")
     radius_image_input.image = img_radius
@@ -3297,7 +3844,9 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
     links.new(scale_radius_math.outputs[0], z_total.inputs[0])
     links.new(z_margin_math.outputs[0], z_total.inputs[1])
 
-    links.new(scale_dist_math.outputs[0], combine_translation.inputs[0])
+    links.new(scale_dist_math.outputs[0], x_total.inputs[0])
+    links.new(x_offset_math.outputs[0], x_total.inputs[1])
+    links.new(x_total.outputs[0], combine_translation.inputs[0])
     links.new(z_total.outputs[0], combine_translation.inputs[2])
 
     links.new(combine_translation.outputs[0], transform_node.inputs['Translation'])

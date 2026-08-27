@@ -139,6 +139,30 @@ class tulips3d_create_binary(bpy.types.Operator):
         empty.binaryScale = 0.01
 
         # ---------------------------------------------
+        # ROTATE AROUND CM - Ben: "let the two stars rotate around the CM
+        # ... rotating the whole binary system around the origin." Rotating
+        # the "Binary" empty ITSELF carries every child (stars, Roche
+        # lobes, labels, markers, arrows, potential surface, mass-transfer
+        # stream) around together for free, since they're all positioned
+        # in LOCAL space relative to it. Speed is artist-controlled
+        # (rotationSpeed, rotations per Time Index step) but modulated by
+        # the true relative orbital angular velocity (omega_orb, normalized
+        # to its own run's max here) - NOT integrated over real elapsed
+        # time (see add_orbital_rotation_driver's docstring for why a
+        # first, fully-physical version of this was rejected: billions of
+        # accumulated real orbits across the star's early, widely-spaced
+        # frames). Toggled off by default (rotateAroundCM's own default) -
+        # "system oriented as it is now, along the x axis".
+        omega_orb_array = d1[key.data_t].get("omega_orb")
+        if omega_orb_array is not None:
+            omega_orb_normalized = np.asarray(omega_orb_array) / np.max(omega_orb_array)
+            empty["binaryOmegaOrbNormalized"] = omega_orb_normalized.tolist()
+            generate_nodes.add_orbital_rotation_driver(empty)
+        else:
+            print("Warning: 'omega_orb' not found in prepped data - "
+                  "the Rotate Around CM toggle will have no effect.")
+
+        # ---------------------------------------------
         # Start adding the GEO NODES and SHADERS
         star_radius_attr_name = "StarRadiusAttribute"
         Teff_attr_name = "TeffAttribute"
@@ -191,7 +215,9 @@ class tulips3d_create_binary(bpy.types.Operator):
         material_name = ob_star1.name+"_Teff_mat"
         ob_star1.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, add_surface_detail=True, \
-                emission_strength_source_obj=empty, time_index_source_obj=empty))
+                emission_strength_source_obj=empty, time_index_source_obj=empty, \
+                surface_texture_path=settings.star_surface_texture_path or None, \
+                teff_toggle_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 1 - physically-shaped equipotential surface (see
@@ -247,7 +273,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                 ob_name1 + "_M1_label", "M1",
                 radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
                 distance_texture_path=r1_exr_path, distance_texture_max_value=r1_exr_max_val, distance_sign=-1.0,
-                nr_of_files=d1.get(key.t_resolution, 498),
+                nr_of_files=d1.get(key.t_resolution, 498), x_offset=0.4,
                 binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
             m1_label.parent = empty
             generate_nodes.add_visibility_toggle_driver(m1_label, empty, "showStarLabels")
@@ -296,7 +322,9 @@ class tulips3d_create_binary(bpy.types.Operator):
         ob_star2.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, \
                 color_attr_name=Teff_attr_name, add_surface_detail=True, \
-                emission_strength_source_obj=empty, time_index_source_obj=empty))
+                emission_strength_source_obj=empty, time_index_source_obj=empty, \
+                surface_texture_path=settings.star_surface_texture_path or None, \
+                teff_toggle_source_obj=empty))
 
         # ---------------------------------------------
         # ROCHE LOBE STAR 2 - see the star 1 section above for the full
@@ -346,12 +374,67 @@ class tulips3d_create_binary(bpy.types.Operator):
                 ob_name2 + "_M2_label", "M2",
                 radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
                 distance_texture_path=r2_exr_path, distance_texture_max_value=r2_exr_max_val, distance_sign=1.0,
-                nr_of_files=d2.get(key.t_resolution, 498),
+                nr_of_files=d2.get(key.t_resolution, 498), x_offset=0.4,
                 binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
             m2_label.parent = empty
             generate_nodes.add_visibility_toggle_driver(m2_label, empty, "showStarLabels")
         else:
             print("Warning: 'r2' not found in prepped data - M2 label not created.")
+
+        # ---------------------------------------------
+        # ROTATION ARROWS - one per star, pointing straight up (+Z - the
+        # project-wide "spin axis" convention, see
+        # add_geo_nodes_rotation_arrow's docstring), length scaled to that
+        # star's own current surface rotation rate (Ben: "if there is
+        # rotation of the stars, visualise the rotation of the stars by
+        # showing the rotation vector above them... make the arrow longer
+        # if the rotation is faster"). Absent entirely - not just hidden -
+        # for a star with no rotation data at all (Ben: "if there is no
+        # rotation data for the stars, do not show the arrow"), e.g. a
+        # MESA run with rotation physics off (DataPrepTulips3D.
+        # loadMesaProfileScalarSurface returns None for that star, so
+        # "omega_surf" is simply absent from data_t/data_t2, same idiom as
+        # every other optional quantity in this function). Both arrows
+        # share ONE physical reference scale (the larger of the two stars'
+        # own max surface omega, not each independently normalized to its
+        # own history) so they're directly comparable to each other, not
+        # just internally self-consistent.
+        omega_info_1 = data_t.get("omega_surf")
+        omega_info_2 = data_t2.get("omega_surf")
+        omega_reference_max = max(
+            [info["max_value"] for info in (omega_info_1, omega_info_2) if info is not None],
+            default=None)
+
+        for arrow_star_nr, omega_info, dist_path, dist_max, dist_sign, rmax_path, rmax_max, d_star, ob_name_star, text_path_star in (
+            (1, omega_info_1, r1_exr_path, r1_exr_max_val, -1.0, Rmax1_exr_path, Rmax1_exr_max_val, d1, ob_name1, text_path1),
+            (2, omega_info_2, r2_exr_path, r2_exr_max_val, 1.0, Rmax2_exr_path, Rmax2_exr_max_val, d2, ob_name2, text_path2),
+        ):
+            if omega_info is not None:
+                omega_exr_path = os.path.join(text_path_star, omega_info["filename"])
+
+                arrow = tulips3dGeometrySimple.make_rotation_arrow_mesh(f"{ob_name_star}_rotation_arrow")
+                arrow.select_set(True)
+                empty.select_set(True)
+                bpy.context.view_layer.objects.active = empty
+                bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+                bpy.ops.object.select_all(action='DESELECT')
+
+                generate_nodes.add_geo_nodes_rotation_arrow(
+                    arrow,
+                    omega_texture_path=omega_exr_path, omega_texture_max_value=omega_info["max_value"],
+                    omega_reference_max=omega_reference_max,
+                    radius_texture_path=rmax_path, radius_texture_max_value=rmax_max,
+                    distance_texture_path=dist_path, distance_texture_max_value=dist_max, distance_sign=dist_sign,
+                    nr_of_files=d_star.get(key.t_resolution, 498),
+                    binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                    arrow_scale_source_obj=empty)
+
+                arrow.data.materials.append(
+                    generate_nodes.create_material_rotation_arrow(arrow.name + "_mat"))
+                generate_nodes.add_visibility_toggle_driver(arrow, empty, "showRotationArrows")
+            else:
+                print(f"Warning: 'omega_surf' not found in prepped data for star {arrow_star_nr} - "
+                      f"rotation arrow not created (rotation physics was probably off for this run).")
 
         # ---------------------------------------------
         # L1 (inner Lagrangian) point marker - sits between the two stars,
@@ -574,12 +657,41 @@ class tulips3d_create_binary(bpy.types.Operator):
                 height_scale=3.0, z_offset=1.0,
                 binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
 
-            generate_nodes.add_wireframe_modifier(
-                potential_surface, thickness=0.15, binary_scale_source_obj=empty, base_thickness=0.15)
-
+            # Slot 0: the solid surface look (Ben: "when the wireframe is
+            # solid, give it a 0.95 transparency and give it a yellow
+            # color") - a fixed look, always used by the mesh's own
+            # original faces. Only actually visible when use_replace=False
+            # below (in "wireframe-only" mode the original faces are
+            # entirely removed from the modifier's output, so this slot
+            # goes unused/invisible then).
             pot_mat = generate_nodes.create_material_wireframe(
-                potential_surface.name + "_mat", color=(0.3, 0.7, 1.0, 1.0), strength=2.0)
+                potential_surface.name + "_mat", color=(1.0, 0.9, 0.1, 1.0), strength=2.0, transparency=0.95)
             potential_surface.data.materials.append(pot_mat)
+
+            # Slot 1: the wireframe look, unchanged from before (opaque
+            # blue) - material_offset=1 below shifts the modifier's own
+            # generated wire-tube geometry onto this slot, so it keeps
+            # this fixed look in BOTH modes: alone (wireframe-only, Ben:
+            # "as is now") when use_replace=True, or overlaid ON TOP of
+            # slot 0's solid surface (Ben: "show also the wireframe over
+            # the solid color") when use_replace=False.
+            pot_wire_mat = generate_nodes.create_material_wireframe(
+                potential_surface.name + "_wire_mat", color=(0.3, 0.7, 1.0, 1.0), strength=2.0)
+            potential_surface.data.materials.append(pot_wire_mat)
+
+            # Ben: "add a toggle... that toggles between a wireframe look
+            # (as is now) and a solid surface look for the potential" ->
+            # then: "could you show also the wireframe over the solid
+            # color?" - so the modifier itself stays permanently enabled;
+            # what the potentialSurfaceWireframe toggle actually drives is
+            # use_replace (True = wire tubes REPLACE the original faces,
+            # "wireframe only"; False = wire tubes are ADDED alongside
+            # them, "solid + wire overlay") - see material_offset above
+            # for how the two material slots line up with this.
+            generate_nodes.add_wireframe_modifier(
+                potential_surface, thickness=0.15, binary_scale_source_obj=empty, base_thickness=0.15,
+                material_offset=1, use_replace_source_obj=empty, use_replace_prop_name="potentialSurfaceWireframe")
+
             generate_nodes.add_visibility_toggle_driver(potential_surface, empty, "showPotentialGrid")
 
             # --- L1 equipotential ring, drawn ON the landscape (Ben: "draw
@@ -643,7 +755,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     # ring on the potential surface.
                     ring.data.materials.clear()
                     ring_mat = generate_nodes.create_material_wireframe(
-                        ring.name + "_mat", color=(1.0, 0.9, 0.2, 1.0), strength=4.0)
+                        ring.name + "_mat", color=(1.0, 0.75, 0.75, 1.0), strength=4.0)
                     ring.data.materials.append(ring_mat)
                     generate_nodes.add_visibility_toggle_driver(ring, empty, "showEquipotentialLines")
             else:
@@ -717,7 +829,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     # Same color/brightness as the L1 ring - all three
                     # equipotentials now read as one consistent "family".
                     outer_mat = generate_nodes.create_material_wireframe(
-                        outer_ring.name + "_mat", color=(1.0, 0.9, 0.2, 1.0), strength=4.0)
+                        outer_ring.name + "_mat", color=(1.0, 0.75, 0.75, 1.0), strength=4.0)
                     outer_ring.data.materials.append(outer_mat)
                     generate_nodes.add_visibility_toggle_driver(outer_ring, empty, "showEquipotentialLines")
                 else:
@@ -881,6 +993,39 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
                         color_attr_name=Teff_attr_name, add_surface_detail=True, \
                         time_index_source_obj=ob))
 
+        # ---------------------------------------------
+        # ROTATION ARROW - see tulips3d_create_binary's own block for the
+        # full explanation. No orbital offset for a standalone star
+        # (distance_texture_path=None, X stays 0), and the reference scale
+        # is just this star's own max surface omega (no companion to
+        # compare against).
+        omega_info = data_t.get("omega_surf")
+        if omega_info is not None:
+            omega_exr_path = os.path.join(text_path, omega_info["filename"])
+
+            arrow = tulips3dGeometrySimple.make_rotation_arrow_mesh(f"{ob_name}_rotation_arrow")
+            arrow.select_set(True)
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = ob
+            bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+            bpy.ops.object.select_all(action='DESELECT')
+
+            generate_nodes.add_geo_nodes_rotation_arrow(
+                arrow,
+                omega_texture_path=omega_exr_path, omega_texture_max_value=omega_info["max_value"],
+                omega_reference_max=omega_info["max_value"],
+                radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
+                nr_of_files=d.get(key.t_resolution, 498),
+                binary_scale_source_obj=ob, base_mesh_radius=BLENDER_STAR_SCALE,
+                arrow_scale_source_obj=ob)
+
+            arrow.data.materials.append(
+                generate_nodes.create_material_rotation_arrow(arrow.name + "_mat"))
+            generate_nodes.add_visibility_toggle_driver(arrow, ob, "showRotationArrows")
+        else:
+            print("Warning: 'omega_surf' not found in prepped data - "
+                  "rotation arrow not created (rotation physics was probably off for this run).")
+
         # Frame-number + age readout, floating above the star, always facing camera
         extra_lines = []
         if "age" in data_t:
@@ -1039,6 +1184,24 @@ class Tulips3DSettingsUI(bpy.types.PropertyGroup):
         # max=256,
     )
 
+    # Ben: "add a texture to the outside of the stars, which is then
+    # altered to reflect the Teff color that is used now as well... give a
+    # texture in Blender in the Properties tab part of our UI, before it
+    # generates the binary visualisation, which will then be used on both
+    # stars." Read by tulips3d_create_binary at Create-binary time (not a
+    # live driver - the image is baked into each star's material's node
+    # tree once, same as every other texture in this addon); shared by
+    # both stars, one field for the whole system. Left empty (default),
+    # both stars keep the existing purely-procedural noise/Voronoi surface
+    # detail - see _build_star_surface_shader_network's own surface_texture_path
+    # handling for the substitution logic.
+    star_surface_texture_path : StringProperty(
+        name="Star Surface Texture",
+        description="Optional image (e.g. a real sun photo) applied to both stars' surfaces and tinted by their own Teff color, replacing the default procedural noise/Voronoi surface detail. Leave empty to keep the procedural detail",
+        subtype="FILE_PATH",
+        default="",
+    )
+
 class VIEW3D_PT_tulips3d_read_dir_panel(bpy.types.Panel):
     """Panel placed in the Properties editor → Scene tab"""
     bl_label = "Tulips3D Load File"
@@ -1077,6 +1240,7 @@ class VIEW3D_PT_tulips3d_read_dir_panel(bpy.types.Panel):
 
         col.separator(factor=1.0, type='LINE')
         col.label(text = "Binary system")
+        col.prop(settings, "star_surface_texture_path")
         op_binary = col.operator("object.tulips3d_create_binary", icon='MESH_CUBE')
 
 
@@ -1099,58 +1263,95 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
             col.label(text = "Object: ")
 
         if context.object:
-            if 'pie_type' in context.object.keys():
+            # Resolve binary_empty EARLY (this used to happen only further
+            # down, after the MESA Time Steps section below) so that
+            # section can fall back to it too - Ben: "I want this
+            # information in the sidebar whichever object you click in the
+            # binary." Most binary objects (potential surface, mass-
+            # transfer stream, M1/M2 labels, L1/L2/L3 markers, rotation
+            # arrows, the L2/L3 equipotential rings) are built fresh in
+            # tulips3d_create_binary and never get t_resolution/pie_type
+            # custom properties set on them directly - only the two
+            # star_sph objects (the full prepped dict), the two
+            # rochelobe_sph objects (a few keys), and anything .copy()'d
+            # from those (e.g. the "..._L1_equipotential" duplicates) do.
+            binary_empty = None
+            if context.object.name == "Binary":
+                binary_empty = context.object
+            elif context.object.parent is not None and context.object.parent.name == "Binary":
+                binary_empty = context.object.parent
 
-                resampled, original, time_scale_type = get_time_resolution_info(context.object)
-                if resampled is not None:
-                    col.label(text = "MESA Time Steps: ")
-                    col.label(text = f"  Resampled: {resampled}")
-                    col.label(text = f"  Original: {original}")
-                    col.label(text = f"  Sampling: {time_scale_type}")
+            resampled, original, time_scale_type = get_time_resolution_info(context.object)
+            if resampled is None and binary_empty is not None:
+                # Every binary object lives at the same depth (a direct
+                # child of "Binary" - confirmed for all of them: stars,
+                # Roche lobes, droplets, labels, markers, potential
+                # surface, mass-transfer stream, rotation arrows, frame
+                # display), so this is a flat search for whichever
+                # sibling actually carries the info, not a tree walk.
+                for child in binary_empty.children:
+                    resampled, original, time_scale_type = get_time_resolution_info(child)
+                    if resampled is not None:
+                        break
 
-                    # Radial scale currently in effect for this object - Ben:
-                    # "for both the binary and profile objects also include
-                    # the radial scale (Rsun or Mass) that is used for the
-                    # object." Binary star_sph/rochelobe_sph objects have no
-                    # mass<->Rsun toggle at all (always physical Rsun); the
-                    # single-star pie/outer_sph objects read their own
-                    # shared "empty" parent's useRsunRadialCoordinate.
+            if resampled is not None:
+                col.label(text = "MESA Time Steps: ")
+                col.label(text = f"  Resampled: {resampled}")
+                col.label(text = f"  Original: {original}")
+                col.label(text = f"  Sampling: {time_scale_type}")
+
+                # Radial scale currently in effect for this object - Ben:
+                # "for both the binary and profile objects also include
+                # the radial scale (Rsun or Mass) that is used for the
+                # object." Binary star_sph/rochelobe_sph objects have no
+                # mass<->Rsun toggle at all (always physical Rsun); the
+                # single-star pie/outer_sph objects read their own
+                # shared "empty" parent's useRsunRadialCoordinate. Only
+                # meaningful for these specific object types - every other
+                # binary object (potential surface, mass-transfer stream,
+                # labels, markers, rotation arrows, ...) simply has no
+                # radial-scale concept of its own, so this line is omitted
+                # for them (radial_scale_label stays None).
+                radial_scale_label = None
+                if 'pie_type' in context.object.keys():
                     if context.object['pie_type'] in ("star_sph", "rochelobe_sph"):
                         radial_scale_label = "Rsun"
                     elif context.object['pie_type'] in ("pie", "outer_sph") and context.object.parent is not None:
                         radial_scale_label = "Rsun" if context.object.parent.useRsunRadialCoordinate else "Mass"
-                    else:
-                        radial_scale_label = None
-                    if radial_scale_label is not None:
-                        col.label(text = f"  Radial scale: {radial_scale_label}")
+                if radial_scale_label is not None:
+                    col.label(text = f"  Radial scale: {radial_scale_label}")
 
-                if context.object['pie_type'] == "pie":
-                    col.separator(factor=1.0, type='LINE')
-                    col.label(text = "MESA Profile: ")
-                    col.prop(ob, "mesaProfileEnum")
-                    if context.object.parent is not None:
-                        col.prop(context.object.parent, "useRsunRadialCoordinate")
-                        # Same shared Object.binaryScale property/driver the
-                        # binary system uses (see add_geo_nodes_profile's
-                        # binary_scale_source_obj) - reused here rather than
-                        # a new property, so a star shown as a single-star
-                        # pie is on the SAME physical Rsun-per-Blender-unit
-                        # scale as the same star shown in the binary
-                        # visualization. "Scale Binary" would be a confusing
-                        # label outside a binary context, so overridden here.
-                        col.prop(context.object.parent, "binaryScale", text="Scale Star")
-                        # Every node previously driven directly by the scene
-                        # frame now reads this instead (Ben: "instead link
-                        # to an input in the sidebar... the user can
-                        # animate the Time index in the sidebar with
-                        # keyframes") - keyframe it here like any other
-                        # property for full control over playback.
-                        col.prop(context.object.parent, "timeIndex")
-                
-                if context.object['pie_type'] == "master":
-                    col.separator(factor=1.0, type='LINE')
-                    col.label(text = "Opening factor: ")
-                    col.prop(ob, "starOpeningFactor")
+            if 'pie_type' in context.object.keys() and context.object['pie_type'] == "pie":
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "MESA Profile: ")
+                col.prop(ob, "mesaProfileEnum")
+                if context.object.parent is not None:
+                    col.prop(context.object.parent, "useRsunRadialCoordinate")
+                    # Same shared Object.binaryScale property/driver the
+                    # binary system uses (see add_geo_nodes_profile's
+                    # binary_scale_source_obj) - reused here rather than
+                    # a new property, so a star shown as a single-star
+                    # pie is on the SAME physical Rsun-per-Blender-unit
+                    # scale as the same star shown in the binary
+                    # visualization. "Scale Binary" would be a confusing
+                    # label outside a binary context, so overridden here.
+                    col.prop(context.object.parent, "binaryScale", text="Scale Star")
+                    # Every node previously driven directly by the scene
+                    # frame now reads this instead (Ben: "instead link
+                    # to an input in the sidebar... the user can
+                    # animate the Time index in the sidebar with
+                    # keyframes") - keyframe it here like any other
+                    # property for full control over playback.
+                    col.prop(context.object.parent, "timeIndex")
+                    col.prop(context.object.parent, "showRotationArrows")
+                    col.prop(context.object.parent, "rotationArrowScale", text="Arrow Scale")
+                    col.prop(context.object.parent, "rotationArrowThickness", text="Arrow Thickness")
+                    col.prop(context.object.parent, "rotationArrowRelativeScale")
+
+            if 'pie_type' in context.object.keys() and context.object['pie_type'] == "master":
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Opening factor: ")
+                col.prop(ob, "starOpeningFactor")
 
             # Binary-system controls: shown for ANY object belonging to a
             # binary system - whichever of its objects (star, Roche lobe
@@ -1162,23 +1363,18 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
             # of the binary you select"). All values live on the shared
             # "Binary" empty (one value for the whole system), so editing
             # any of them here always affects the whole binary regardless
-            # of which object triggered this panel to show.
-            binary_empty = None
-            if context.object.name == "Binary":
-                binary_empty = context.object
-            elif context.object.parent is not None and context.object.parent.name == "Binary":
-                binary_empty = context.object.parent
-
+            # of which object triggered this panel to show. (binary_empty
+            # itself was already resolved above, before the MESA Time
+            # Steps section.)
             if binary_empty is not None:
+                # Reordered per Ben's request: Time first (the control
+                # you're most likely to touch while scrubbing/animating),
+                # then Binary System (the other whole-system control),
+                # then per-star appearance groups (Star options, Rotation,
+                # Roche Lobes, Mass Transfer) in roughly "what's on the
+                # star itself" -> "what's between the stars" order.
                 col.separator(factor=1.0, type='LINE')
-                col.label(text = "Star options")
-                col.prop(binary_empty, "starEmissionStrength")
-                col.prop(binary_empty, "showStarLabels")
-                col.prop(binary_empty, "starLabelScale")
-
-                col.separator(factor=1.0, type='LINE')
-                col.label(text = "Binary System")
-                col.prop(binary_empty, "binaryScale")
+                col.label(text = "Time")
                 # Every node previously driven directly by the scene frame
                 # (both stars' whole node graphs, Roche lobes, labels,
                 # markers, potential surface, mass-transfer stream, frame
@@ -1187,8 +1383,29 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 col.prop(binary_empty, "timeIndex")
 
                 col.separator(factor=1.0, type='LINE')
+                col.label(text = "Binary System")
+                col.prop(binary_empty, "binaryScale")
+                col.prop(binary_empty, "rotateAroundCM")
+                col.prop(binary_empty, "rotationSpeed")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Star options")
+                col.prop(binary_empty, "starEmissionStrength")
+                col.prop(binary_empty, "showStarLabels")
+                col.prop(binary_empty, "starLabelScale")
+                col.prop(binary_empty, "useTeffColoring")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Rotation")
+                col.prop(binary_empty, "showRotationArrows")
+                col.prop(binary_empty, "rotationArrowScale", text="Arrow Scale")
+                col.prop(binary_empty, "rotationArrowThickness", text="Arrow Thickness")
+                col.prop(binary_empty, "rotationArrowRelativeScale")
+
+                col.separator(factor=1.0, type='LINE')
                 col.label(text = "Roche Lobes")
                 col.prop(binary_empty, "showPotentialGrid")
+                col.prop(binary_empty, "potentialSurfaceWireframe")
                 col.prop(binary_empty, "showEquipotentialLines")
                 col.prop(binary_empty, "rochelobeThickness")
                 col.prop(binary_empty, "showLPointMarkers")
@@ -1217,6 +1434,14 @@ def register():
 
     # Attach the PropertyGroup to the scene
     bpy.types.Scene.Tulips3DSettingsUI = bpy.props.PointerProperty(type=Tulips3DSettingsUI)
+
+    # Registers the SCRIPTED-driver helper function add_orbital_rotation_driver's
+    # driver expression calls by name - see that function's docstring.
+    # Provided by the addon itself (not text embedded in a .blend file), so
+    # this does NOT trigger Blender's "auto-run python scripts" security
+    # prompt for scripted drivers, unlike a function defined inside the
+    # .blend itself would.
+    bpy.app.driver_namespace['tulips3d_orbital_rotation_lookup'] = generate_nodes.tulips3d_orbital_rotation_lookup
 
     # The enum needs to be linked to the object (not scene), to update propertly
     # https://harlepengren.com/how-to-make-a-dynamic-dropdown-in-blender-python/
@@ -1253,6 +1478,22 @@ def register():
     bpy.types.Object.showPotentialGrid = bpy.props.BoolProperty(
         name="Show Potential Grid",
         description="Show or hide the Roche potential surface (wireframe landscape)",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_wireframe_modifier puts a driver directly on the
+    # potential surface's own Wireframe modifier's use_replace reading
+    # this same property. Ben: "add a toggle... that toggles between a
+    # wireframe look (as is now) and a solid surface look for the
+    # potential" - then, once solid mode existed: "could you show also
+    # the wireframe over the solid color?" So True = wire tubes REPLACE
+    # the solid faces (wireframe-only, today's default look); False = wire
+    # tubes are ADDED alongside the solid faces (solid surface with the
+    # wireframe overlaid on top).
+    bpy.types.Object.potentialSurfaceWireframe = bpy.props.BoolProperty(
+        name="Potential Surface Wireframe",
+        description="Show the Roche potential surface as a wireframe only (on, default), or as a solid filled surface with the wireframe overlaid on top (off)",
         default=True,
     )
 
@@ -1355,6 +1596,38 @@ def register():
         max=10.0,
     )
 
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_orbital_rotation_driver puts a SCRIPTED driver
+    # directly on the empty's own rotation_euler Z axis reading this same
+    # property (plus timeIndex and rotationSpeed, plus the baked
+    # "binaryOmegaOrbNormalized" custom property). Ben: "let the two stars
+    # rotate around the CM... When it is toggled off I want the system
+    # oriented as it is now (along the x axis)" - default False matches
+    # that.
+    bpy.types.Object.rotateAroundCM = bpy.props.BoolProperty(
+        name="Rotate Around CM",
+        description="Rotate the whole binary system around its center of mass (the world origin) over time, at a rate that follows the true relative orbital speed. Off = fixed orientation along the X axis",
+        default=False,
+    )
+
+    # Also lives on the shared "Binary" empty, read by the same
+    # add_orbital_rotation_driver/tulips3d_orbital_rotation_lookup pair as
+    # rotateAroundCM above. Ben's own design: NOT tied to the real orbital
+    # period in absolute terms (an earlier, fully-physical version
+    # accumulated billions of real orbits across the star's early, widely-
+    # spaced frames - see that function's docstring) - this sets the
+    # overall pace in rotations per Time Index step, at the point in the
+    # run with the FASTEST relative orbital speed (the normalized rate
+    # maxes out at 1.0 there); everywhere else the system rotates slower,
+    # in proportion to the true relative orbital speed at that time.
+    bpy.types.Object.rotationSpeed = bpy.props.FloatProperty(
+        name="Rotation Speed",
+        description="Rotations per Time Index step at the run's fastest orbital point, scaled down elsewhere to match the true relative orbital speed",
+        default=0.1,
+        min=0.0,
+        max=5.0,
+    )
+
     # Also lives on the shared "Binary" empty, same one-slider-for-both-stars
     # pattern as binaryScale above. No update= callback needed:
     # generate_nodes._build_star_surface_shader_network puts a driver
@@ -1396,6 +1669,22 @@ def register():
         max=100.0,
     )
 
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes._build_star_surface_shader_network puts a driver
+    # directly on its color_toggle MixRGB node's Fac reading this same
+    # property, same live dependency-graph propagation reasoning as every
+    # other toggle here. Ben: "add a toggle in the sidebar, under Star
+    # options, that toggles the Teff coloring on and off. So when it is on
+    # it should be like it is now, when it is off it should use the
+    # texture colors (if the texture is giving, with no texture, make the
+    # star orange when the toggle is off)." Default True = today's
+    # behavior (Teff-tinted).
+    bpy.types.Object.useTeffColoring = bpy.props.BoolProperty(
+        name="Use Teff Coloring",
+        description="Tint the star surface by its real Teff color (on, default) or show the raw surface texture's own colors / a flat orange if no texture is given (off)",
+        default=True,
+    )
+
     # Lives on the shared "Binary" empty (for the binary) or the star-pie's
     # own root empty (for a single-star pie) - same shared-owner pattern as
     # binaryScale. Every node that used to be driven directly by the scene's
@@ -1414,6 +1703,71 @@ def register():
         default=0.0,
     )
 
+    # Lives on the shared "Binary" empty (for the binary) or the star-pie's
+    # own root empty (for a single-star pie), same shared-owner pattern as
+    # binaryScale/timeIndex above. No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts a driver directly on
+    # each rotation-arrow object's hide_viewport/hide_render reading this
+    # same property. Ben: "make this an option you can toggle on and off in
+    # the UI sidebar." Note this ONLY hides an arrow that was already built -
+    # a star with no rotation data at all never gets an arrow object in the
+    # first place (Ben: "if there is no rotation data for the stars, do not
+    # show the arrow"), so this toggle has no effect for such a star.
+    bpy.types.Object.showRotationArrows = bpy.props.BoolProperty(
+        name="Show Rotation Arrows",
+        description="Show or hide the rotation-rate arrows above each star (only present for stars with rotation data)",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty / star-pie root empty, same
+    # pattern as lPointMarkerScale above. No update= callback needed:
+    # generate_nodes.add_geo_nodes_rotation_arrow puts a driver directly on
+    # the arrow's Transform Scale (both its fixed thickness AND its omega-
+    # driven length ceiling) reading this same property combined with
+    # binaryScale.
+    bpy.types.Object.rotationArrowScale = bpy.props.FloatProperty(
+        name="Rotation Arrow Scale",
+        description="Size of the rotation-rate arrows above each star, as a fraction of the star's base mesh radius",
+        default=1.0,
+        min=0.01,
+        max=10.0,
+    )
+
+    # Also lives on the shared "Binary" empty / star-pie root empty. No
+    # update= callback needed: generate_nodes.add_geo_nodes_rotation_arrow
+    # puts a driver directly on a GeometryNodeSwitch reading this same
+    # property (same pattern as add_geo_nodes_profile's own
+    # useRsunRadialCoordinate toggle). True (default) = each star's arrow
+    # normalized to its OWN min/max rotation rate (always visible/legible);
+    # False = both stars' arrows on one shared physical rad/s scale
+    # (directly comparable, but a much-slower star's arrow can become
+    # near-invisible - real binaries can differ by many orders of
+    # magnitude here). Ben: "make it an option you can toggle in the
+    # sidebar UI" (after testing showed a shared scale can make one star's
+    # arrow effectively disappear).
+    bpy.types.Object.rotationArrowRelativeScale = bpy.props.BoolProperty(
+        name="Relative Arrow Scale",
+        description="Scale each star's rotation arrow to its own min/max rotation rate (always visible) instead of one shared physical scale between both stars (directly comparable, but the slower star's arrow may be hard to see)",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty / star-pie root empty. No
+    # update= callback needed: generate_nodes.add_geo_nodes_rotation_arrow
+    # puts a driver directly on the arrow's Transform Scale-X/Scale-Y
+    # (girth only, NOT length) reading this same property, combined with
+    # rotationArrowScale and binaryScale. Ben: "I would also like to be
+    # able to make the arrow fatter/wider besides scale it" - a separate
+    # multiplier from rotationArrowScale (which resizes the whole arrow,
+    # thickness AND length ceiling together) so girth can be adjusted
+    # independently.
+    bpy.types.Object.rotationArrowThickness = bpy.props.FloatProperty(
+        name="Rotation Arrow Thickness",
+        description="Girth of the rotation-rate arrows, independent of their overall Rotation Arrow Scale (does not affect length)",
+        default=1.0,
+        min=0.1,
+        max=10.0,
+    )
+
 def unregister():
     # Remove the properties first
     if hasattr(bpy.types.Scene, "Tulips3DSettingsUI"):
@@ -1422,6 +1776,8 @@ def unregister():
         del bpy.types.Object.useRsunRadialCoordinate
     if hasattr(bpy.types.Object, "showPotentialGrid"):
         del bpy.types.Object.showPotentialGrid
+    if hasattr(bpy.types.Object, "potentialSurfaceWireframe"):
+        del bpy.types.Object.potentialSurfaceWireframe
     if hasattr(bpy.types.Object, "showEquipotentialLines"):
         del bpy.types.Object.showEquipotentialLines
     if hasattr(bpy.types.Object, "showLPointMarkers"):
@@ -1438,14 +1794,30 @@ def unregister():
         del bpy.types.Object.massTransferThickness
     if hasattr(bpy.types.Object, "binaryScale"):
         del bpy.types.Object.binaryScale
+    if hasattr(bpy.types.Object, "rotateAroundCM"):
+        del bpy.types.Object.rotateAroundCM
+    if hasattr(bpy.types.Object, "rotationSpeed"):
+        del bpy.types.Object.rotationSpeed
     if hasattr(bpy.types.Object, "starEmissionStrength"):
         del bpy.types.Object.starEmissionStrength
     if hasattr(bpy.types.Object, "showStarLabels"):
         del bpy.types.Object.showStarLabels
     if hasattr(bpy.types.Object, "starLabelScale"):
         del bpy.types.Object.starLabelScale
+    if hasattr(bpy.types.Object, "useTeffColoring"):
+        del bpy.types.Object.useTeffColoring
     if hasattr(bpy.types.Object, "timeIndex"):
         del bpy.types.Object.timeIndex
+    if hasattr(bpy.types.Object, "showRotationArrows"):
+        del bpy.types.Object.showRotationArrows
+    if hasattr(bpy.types.Object, "rotationArrowScale"):
+        del bpy.types.Object.rotationArrowScale
+    if hasattr(bpy.types.Object, "rotationArrowRelativeScale"):
+        del bpy.types.Object.rotationArrowRelativeScale
+    if hasattr(bpy.types.Object, "rotationArrowThickness"):
+        del bpy.types.Object.rotationArrowThickness
+
+    bpy.app.driver_namespace.pop('tulips3d_orbital_rotation_lookup', None)
 
     for cls in reversed(classes):
         try:
