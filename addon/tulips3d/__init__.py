@@ -29,7 +29,16 @@ bl_info = {
     "name": "Tulips3D",
     "author": "B.L. de Vries",
     "version": (0, 0, 1.1),
-    "blender": (4, 5, 0),          # <-- target version
+    # Found via code review, not a user report: this was still (4, 5, 0)
+    # even though setup_compositor_bloom (called unconditionally at the top
+    # of both tulips3d_create_binary and tulips3d_create_star_profile_pie)
+    # uses scene.compositing_node_group, a Blender 5.x-only API - the
+    # Blender 4.5 compositor is a completely different, non-node-group
+    # shape (scene.node_tree/use_nodes) with no such attribute at all, so
+    # both of this addon's main operators would raise an immediate
+    # AttributeError on 4.5. Bumped to match what every test this project
+    # actually runs against (Blender 5.2 LTS).
+    "blender": (5, 2, 0),          # <-- target version
     "location": "Properties > Scene",
     "description": "Adds a 3D visualisation of the output of the MESA stellar evolution code.",
     "category": "Object",
@@ -37,14 +46,153 @@ bl_info = {
 
 BLENDER_STAR_SCALE = 10.
 
+# Ben: "let's try this mass transfer along a previous route [the funnel
+# tube]... for now remove the particles from the visualisation (leave
+# them in the code)." Keeps tulips3d_create_binary from building the
+# particle-pool object at all - flip back to True to re-enable it; the
+# implementation itself (add_geo_nodes_particle_pool,
+# make_particle_pool_mesh, create_material_particle_pool, and the
+# massTransferParticleRate/massTransferFlowSpeed properties) is untouched.
+#
+# The funnel/tube itself (the "previous route" mentioned above -
+# add_geo_nodes_mass_transfer_stream, make_mass_transfer_stream_mesh,
+# create_material_mass_transfer_stream) was later removed entirely (Ben:
+# "take the funnel approach for the mass transfer out of the code and
+# UI... I want to build on this particle and curve method more") in
+# favor of the donor->accretor guide-line Curve object (see
+# add_donor_accretor_line_drivers) combined with Blender's own native
+# Curve Guide particle physics, set up directly by the user in Blender's
+# own Physics/Particle UI rather than baked into this addon. This CR3BP
+# particle-pool approach stays dormant/untouched below, independent of
+# that decision.
+CREATE_MASS_TRANSFER_PARTICLES = False
+
 # ######################################################
 #
 # ######################################################
 def load_from_pickle(filepath):
     '''Reads a dict from a pickle file'''
-    dbfile = open(filepath, 'rb')    
+    dbfile = open(filepath, 'rb')
     data_dict = pickle.load(dbfile)
     return data_dict
+
+# ######################################################
+# Compositor Bloom - Ben: "add a Compositor Node to it and add to the
+# default node a Bloom node that makes the stars shine" (both the
+# single-star pie and the binary visualisation). Blender 5.2's own
+# compositor is now a node-GROUP system (same NodeTree family as
+# Geometry/Shader node groups - `scene.compositing_node_group`, a
+# reusable datablock in `bpy.data.node_groups`), not the old fixed
+# per-scene "Render Layers -> Composite" pair from earlier Blender
+# versions - `CompositorNodeComposite` doesn't even exist anymore,
+# replaced by a plain `NodeGroupOutput` reading the group's own declared
+# "Image" output socket. The Glare node's own long-standing `glare_type`
+# Python enum property is ALSO gone in this version - "which glare
+# effect" is now an input SOCKET of type NodeSocketMenu named "Type",
+# whose valid values are the human-readable labels themselves (verified
+# directly): 'Bloom', 'Ghosts', 'Streaks', 'Fog Glow', 'Simple Star',
+# 'Sun Beams', 'Kernel' - not the old uppercase identifiers.
+# ######################################################
+def setup_compositor_bloom(scene):
+    '''Ensures scene has a compositor node group with EXACTLY ONE
+    'Bloom'-type Glare node in its output chain: Render Layers -> Bloom
+    -> Group Output (and Viewer, for a live preview) - adding the whole
+    chain if none exists yet.
+
+    SELF-HEALING, not just idempotent - Ben hit this twice: "You now add
+    two bloom nodes to the compositor nodes, only one is needed", then
+    (after a first fix that only made NEW duplicates less likely, not
+    already-existing ones go away) showed a screenshot of two Bloom
+    nodes chained in series in the SAME tree, then "Just make this"
+    with a screenshot of the correct single-Bloom target layout. Rather
+    than keep chasing every possible way a second Bloom node could have
+    appeared (redo-panel undo/rerun, manual duplication, etc.), this
+    function now actively DETECTS and COLLAPSES any extra Bloom-type
+    Glare nodes it finds back down to exactly one, every time it runs -
+    an enforced end-state instead of a one-shot creation guard, so it
+    repairs an already-broken file too, not just prevents new breakage.'''
+    ng = scene.compositing_node_group
+    if ng is None:
+        # Reuse an existing tree with a Bloom node already in it if one
+        # exists anywhere (e.g. scene.compositing_node_group itself got
+        # reset by Blender's own undo without the datablock being
+        # deleted - a real, confirmed scenario, not just theoretical).
+        for ng_candidate in bpy.data.node_groups:
+            if ng_candidate.bl_idname == 'CompositorNodeTree' and any(
+                n.bl_idname == 'CompositorNodeGlare' for n in ng_candidate.nodes
+            ):
+                ng = ng_candidate
+                scene.compositing_node_group = ng
+                break
+
+    if ng is None:
+        ng = bpy.data.node_groups.new("Compositor", type='CompositorNodeTree')
+        ng.interface.new_socket(name="Image", in_out='OUTPUT', socket_type='NodeSocketColor')
+        scene.compositing_node_group = ng
+        rlayers = ng.nodes.new("CompositorNodeRLayers")
+        out_node = ng.nodes.new("NodeGroupOutput")
+        upstream_socket = rlayers.outputs['Image']
+    else:
+        out_node = next((n for n in ng.nodes if n.bl_idname == 'NodeGroupOutput'), None)
+        if out_node is None:
+            print("Warning: scene's own compositor node group has no Group Output node - "
+                  "Bloom node not added (leaving the existing setup untouched).")
+            return
+
+        # --- Collapse any existing Glare nodes down to exactly one ---
+        glare_nodes = [n for n in ng.nodes if n.bl_idname == 'CompositorNodeGlare']
+        if len(glare_nodes) >= 1:
+            keep = glare_nodes[0]
+            keep.name = "Bloom"
+            keep.label = "Bloom"
+            keep.inputs['Type'].default_value = 'Bloom'
+            for extra in glare_nodes[1:]:
+                # Reconnect whatever fed the extra node directly to
+                # whatever it fed, then remove it - keeps the rest of
+                # the chain intact instead of just deleting blindly.
+                upstream_link = extra.inputs['Image'].links[0] if extra.inputs['Image'].is_linked else None
+                if upstream_link is not None:
+                    for dl in list(extra.outputs['Image'].links):
+                        ng.links.new(upstream_link.from_socket, dl.to_socket)
+                ng.nodes.remove(extra)
+            # Make sure Group Output AND Viewer both read from the one
+            # surviving Bloom node, matching the intended layout exactly
+            # - Ben: "remove the floating connection that is not going
+            # anywhere" (a stray link off Bloom's own output, left over
+            # from whatever earlier broken state produced the duplicate
+            # in the first place - the reconnect loop above only
+            # touches links belonging to the REMOVED nodes, not any
+            # pre-existing stray link on the survivor itself). Clear
+            # EVERY existing outgoing link from every output of the
+            # kept node first (Image/Glare/Highlights - only Image
+            # should ever be connected to anything), then add back
+            # exactly the two wanted ones - guarantees no leftover
+            # dangling link can survive, regardless of where it came
+            # from.
+            viewer = next((n for n in ng.nodes if n.bl_idname == 'CompositorNodeViewer'), None)
+            if viewer is None:
+                viewer = ng.nodes.new("CompositorNodeViewer")
+            for out_socket in keep.outputs:
+                for stray_link in list(out_socket.links):
+                    ng.links.remove(stray_link)
+            ng.links.new(keep.outputs['Image'], out_node.inputs[0])
+            ng.links.new(keep.outputs['Image'], viewer.inputs[0])
+            return
+
+        if not out_node.inputs[0].is_linked:
+            print("Warning: scene's own compositor node group has no recognizable output link - "
+                  "Bloom node not added (leaving the existing setup untouched).")
+            return
+        upstream_socket = out_node.inputs[0].links[0].from_socket
+
+    glare = ng.nodes.new("CompositorNodeGlare")
+    glare.name = "Bloom"
+    glare.label = "Bloom"
+    glare.inputs['Type'].default_value = 'Bloom'
+    ng.links.new(upstream_socket, glare.inputs['Image'])
+    ng.links.new(glare.outputs['Image'], out_node.inputs[0])
+    viewer = ng.nodes.new("CompositorNodeViewer")
+    ng.links.new(glare.outputs['Image'], viewer.inputs[0])
 
 # ######################################################
 # OPERATOR: CREATE BINARY SYSTEM 
@@ -56,8 +204,10 @@ class tulips3d_create_binary(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        settings = context.scene.Tulips3DSettingsUI 
+        settings = context.scene.Tulips3DSettingsUI
         print(f"Creating binary")
+
+        setup_compositor_bloom(context.scene)
 
         # ---------------------------------------------
         # Create Meshes for Star 1 and RL1
@@ -118,9 +268,43 @@ class tulips3d_create_binary(bpy.types.Operator):
 
         # ---------------------------------------------
         # Combine all the meshes in an empty
-        bpy.ops.object.empty_add(type="PLAIN_AXES")
-        empty = bpy.context.active_object
-        empty.name = "Binary"
+        # REUSE the existing "Binary" empty if one is already there, rather
+        # than deleting it and creating a fresh one (unlike every other
+        # object this function creates, which DOES delete-then-recreate via
+        # delete_existing_object). Without this, rebuilding a second time in
+        # the same session can't reuse the "Binary" name (Blender
+        # auto-suffixes to "Binary.001"), which cascades into every child
+        # object named empty.name + "_..." (donor-accretor line, frame
+        # display, L2/L3 equipotential rings) also getting a new,
+        # differently-prefixed name each time - see
+        # [[tulips3d-stale-object-duplicate-bug]] for the original version
+        # of this exact class of bug.
+        #
+        # DELETING it (tried first, then reverted) is actively WORSE than
+        # the original bug: many child objects (L1/L2/L3 markers, Roche
+        # lobe droplets, the potential surface, equipotential rings, the
+        # donor-accretor line) have their own hide_viewport/hide_render
+        # driven by add_visibility_toggle_driver's driver, whose variable
+        # targets THIS SPECIFIC "Binary" object as its `id` - deleting that
+        # object invalidates every one of those drivers on the OLD run's
+        # objects (still alive at this point, not yet reached by their own
+        # delete_existing_object call further down), which then evaluate
+        # their "show" variable as 0/missing, forcing hide_viewport=True.
+        # Once hidden, Object.select_set(True) silently no-ops (confirmed
+        # directly: ob.select_get() stays False after calling it), so their
+        # own later delete_existing_object("die_of_hide_viewport") call sees
+        # context.selected_objects == [] and bpy.ops.object.delete() quietly
+        # returns {'CANCELLED'} instead of raising - the object survives as
+        # a permanent, never-visible-again orphan. Reusing the SAME "Binary"
+        # object instance instead keeps every driver's target id valid
+        # across rebuilds, since re-running the same add_*_driver calls on
+        # the same paths is itself idempotent (driver_add reuses an
+        # existing driver at that path rather than duplicating it).
+        empty = bpy.data.objects.get("Binary")
+        if empty is None:
+            bpy.ops.object.empty_add(type="PLAIN_AXES")
+            empty = bpy.context.active_object
+            empty.name = "Binary"
 
         empty.select_set(True)
         ob_star1.select_set(True)
@@ -137,6 +321,19 @@ class tulips3d_create_binary(bpy.types.Operator):
         # nodes get a driver reading this same property (add_binary_scale_driver in
         # generate_nodes.py), so one slider rescales the whole system together.
         empty.binaryScale = 0.01
+
+        # Ben: "you can disable the Radial Scale setting in the binary
+        # case (leave it for the pies, it works well there). In the
+        # binary case you can set the Radial Scale by default to
+        # Physical Radius in Rsun" - the underlying Mass/Rsun/LogR switch
+        # mechanism (add_radial_scale_switch, see [[tulips3d-radial-
+        # scale-system-wide]]) stays fully wired up for every object in
+        # the binary, just locked to RSUN here and no longer exposed as a
+        # sidebar control for binaries (see SIDEBAR_PT_tulips3d_panel.draw) -
+        # the single-star pie's own "MESA Profile" section still exposes
+        # its own object's radialCoordinateMode, untouched, and still
+        # defaults to MASS as before.
+        empty.radialCoordinateMode = 'RSUN'
 
         # ---------------------------------------------
         # ROTATE AROUND CM - Ben: "let the two stars rotate around the CM
@@ -184,6 +381,16 @@ class tulips3d_create_binary(bpy.types.Operator):
         # BOTH stars' own radius at once.
         Rmax1_exr_path, Rmax1_exr_max_val = Rmax_exr_path, Rmax_exr_max_val
 
+        # Mass-coordinate ("Rmax") alternative to the physical-radius
+        # ("Rmax_Rsun") texture above - same alt_radius_texture_path the
+        # single-star pie already uses, now also wired into the binary's
+        # own star_sph object (Ben: "This should work for both the pies
+        # as well as the binary visualisations").
+        Rmax_mass_exr_path1, Rmax_mass_exr_max_val1 = None, None
+        if "Rmax" in data_t:
+            Rmax_mass_exr_path1 = os.path.join(text_path1, data_t["Rmax"]["filename"])
+            Rmax_mass_exr_max_val1 = data_t["Rmax"]["max_value"]
+
         Teff_exr_filename = data_t["colored_logTeff"]["filename"]
         Teff_exr_path = os.path.join(text_path1, Teff_exr_filename)
         print(os.path.isfile(Teff_exr_path), Teff_exr_path)
@@ -211,7 +418,11 @@ class tulips3d_create_binary(bpy.types.Operator):
                     distance_sign=-1.0,\
                     nr_of_files=d1.get(key.t_resolution, 498),\
                     binary_scale_source_obj=empty,\
-                    base_mesh_radius=BLENDER_STAR_SCALE)
+                    base_mesh_radius=BLENDER_STAR_SCALE,\
+                    alt_radius_texture_path=Rmax_mass_exr_path1,\
+                    alt_radius_texture_max_value=Rmax_mass_exr_max_val1,\
+                    radial_scale_mode_source_obj=empty,\
+                    drive_object_location=True)
         material_name = ob_star1.name+"_Teff_mat"
         ob_star1.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, color_attr_name=Teff_attr_name, add_surface_detail=True, \
@@ -254,6 +465,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     nr_of_files=d1.get(key.t_resolution, 498),\
                     binary_scale_source_obj=empty,\
                     base_mesh_radius=BLENDER_STAR_SCALE,\
+                    radial_scale_mode_source_obj=empty,\
                     shape_texture_path=rl_shape_path_1, shape_texture_max_value=rl_shape_max_1,\
                     shape_n_theta=rl_n_theta_1, shape_n_phi=rl_n_phi_1)
         material_name = RL_sphere1.name+"_rochelobe_mat"
@@ -274,7 +486,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                 radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
                 distance_texture_path=r1_exr_path, distance_texture_max_value=r1_exr_max_val, distance_sign=-1.0,
                 nr_of_files=d1.get(key.t_resolution, 498), x_offset=0.4,
-                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                radial_scale_mode_source_obj=empty)
             m1_label.parent = empty
             generate_nodes.add_visibility_toggle_driver(m1_label, empty, "showStarLabels")
         else:
@@ -291,6 +504,11 @@ class tulips3d_create_binary(bpy.types.Operator):
         Rmax_exr_max_val = data_t2[rmax_units_label]["max_value"]
         Rmax_exr_path = os.path.join(text_path2, Rmax_exr_filename)
         Rmax2_exr_path, Rmax2_exr_max_val = Rmax_exr_path, Rmax_exr_max_val
+
+        Rmax_mass_exr_path2, Rmax_mass_exr_max_val2 = None, None
+        if "Rmax" in data_t2:
+            Rmax_mass_exr_path2 = os.path.join(text_path2, data_t2["Rmax"]["filename"])
+            Rmax_mass_exr_max_val2 = data_t2["Rmax"]["max_value"]
 
         Teff_exr_filename = data_t2["colored_logTeff"]["filename"]
         Teff_exr_path = os.path.join(text_path2, Teff_exr_filename)
@@ -317,7 +535,11 @@ class tulips3d_create_binary(bpy.types.Operator):
                     distance_sign=1.0,\
                     nr_of_files=d2.get(key.t_resolution, 498),\
                     binary_scale_source_obj=empty,\
-                    base_mesh_radius=BLENDER_STAR_SCALE)
+                    base_mesh_radius=BLENDER_STAR_SCALE,\
+                    alt_radius_texture_path=Rmax_mass_exr_path2,\
+                    alt_radius_texture_max_value=Rmax_mass_exr_max_val2,\
+                    radial_scale_mode_source_obj=empty,\
+                    drive_object_location=True)
         material_name = ob_star2.name+"_Teff_mat"
         ob_star2.data.materials.append(
             generate_nodes.create_material_pie_shell(material_name, \
@@ -358,6 +580,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     nr_of_files=d2.get(key.t_resolution, 498),\
                     binary_scale_source_obj=empty,\
                     base_mesh_radius=BLENDER_STAR_SCALE,\
+                    radial_scale_mode_source_obj=empty,\
                     shape_texture_path=rl_shape_path_2, shape_texture_max_value=rl_shape_max_2,\
                     shape_n_theta=rl_n_theta_2, shape_n_phi=rl_n_phi_2)
         material_name = RL_sphere2.name+"_rochelobe_mat"
@@ -375,7 +598,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                 radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
                 distance_texture_path=r2_exr_path, distance_texture_max_value=r2_exr_max_val, distance_sign=1.0,
                 nr_of_files=d2.get(key.t_resolution, 498), x_offset=0.4,
-                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                radial_scale_mode_source_obj=empty)
             m2_label.parent = empty
             generate_nodes.add_visibility_toggle_driver(m2_label, empty, "showStarLabels")
         else:
@@ -427,7 +651,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                     distance_texture_path=dist_path, distance_texture_max_value=dist_max, distance_sign=dist_sign,
                     nr_of_files=d_star.get(key.t_resolution, 498),
                     binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
-                    arrow_scale_source_obj=empty)
+                    arrow_scale_source_obj=empty, radial_scale_mode_source_obj=empty)
 
                 arrow.data.materials.append(
                     generate_nodes.create_material_rotation_arrow(arrow.name + "_mat"))
@@ -461,7 +685,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                         distance_texture_path=l1_exr_path, distance_texture_max_value=l1_exr_max_val,\
                         nr_of_files=d1.get(key.t_resolution, 498),\
                         binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,\
-                        marker_scale_source_obj=empty)
+                        marker_scale_source_obj=empty, radial_scale_mode_source_obj=empty)
 
             l1_mat = bpy.data.materials.new(l1_marker.name+"_mat")
             l1_mat.use_nodes = True
@@ -504,7 +728,7 @@ class tulips3d_create_binary(bpy.types.Operator):
                             distance_texture_path=marker_exr_path, distance_texture_max_value=marker_exr_max_val,\
                             nr_of_files=d1.get(key.t_resolution, 498),\
                             binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,\
-                            marker_scale_source_obj=empty)
+                            marker_scale_source_obj=empty, radial_scale_mode_source_obj=empty)
 
                 lx_mat = bpy.data.materials.new(lx_marker.name+"_mat")
                 lx_mat.use_nodes = True
@@ -555,7 +779,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                     distance_texture_path=dist_path, distance_texture_max_value=dist_max,
                     distance_sign=dist_sign, x_sign=rl_x_sign,
                     nr_of_files=d_star.get(key.t_resolution, 498),
-                    binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                    binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                    radial_scale_mode_source_obj=empty)
 
                 droplet_mat = generate_nodes.create_material_rochelobe_droplet(
                     droplet.name + "_mat", transparency=empty.rochelobeTransparency)
@@ -567,16 +792,21 @@ class tulips3d_create_binary(bpy.types.Operator):
                       f"'{rl_sphere.name}' - 3D Roche lobe droplet not created.")
 
         # ---------------------------------------------
-        # MASS TRANSFER STREAM - a separate object connecting the two stars'
-        # own surfaces (Ben: "make a connection between the two stars ...
-        # that visualizes the mass transfer. Make it more opaque when the
-        # mdot is higher and more transparent and invisible when mdot is
-        # low", pointing to examples/eso1230a-1401415947.jpg for the look,
-        # minus the accretion disk - "only the connecting mass flow").
-        # log_abs_mdot is computed identically in both stars' own prep
-        # passes (same reasoning as L1_dist_from_CM/phi_l1_softened above),
-        # so either d1 or d2's copy works - arbitrarily uses d1's.
+        # MASS TRANSFER - log_abs_mdot is computed identically in both
+        # stars' own prep passes (same reasoning as
+        # L1_dist_from_CM/phi_l1_softened above), so either d1 or d2's copy
+        # works - arbitrarily uses d1's. Historically this block also built
+        # a funnel/tube object connecting the two stars' own surfaces (Ben:
+        # "make a connection between the two stars ... that visualizes the
+        # mass transfer"); that was removed (Ben: "take the funnel approach
+        # for the mass transfer out of the code and UI... I want to build
+        # on this particle and curve method more") in favor of the
+        # donor->accretor guide line + Curve Guide particle physics (see
+        # CREATE_MASS_TRANSFER_PARTICLES's own comment above) - only the
+        # mdot calibration below (still needed by the dormant CR3BP
+        # particle-pool code just below it) remains from that block.
         mdot_info = data_t.get("log_abs_mdot")
+        mdot_raw_array = None
         if mdot_info and r1_exr_path is not None and r2_exr_path is not None:
             mdot_exr_path_stream = os.path.join(text_path1, mdot_info["filename"])
             mdot_exr_max_val_stream = mdot_info["max_value"]
@@ -589,32 +819,249 @@ class tulips3d_create_binary(bpy.types.Operator):
             mdot_raw_array = np.array(d1[key.data_t]["log_abs_mdot"])
             mdot_data_min = float(mdot_raw_array.min())
             mdot_data_max = float(mdot_raw_array.max())
+            # Also baked directly onto the empty as a plain custom
+            # ID-property list (Ben: "add a mass transfer threshold to the
+            # UI sidebar... set the scale... to 0.0 [or] (0.2, 0.2, 0.2)")
+            # - read back later by add_mass_transfer_particle_scale_driver
+            # via a SCRIPTED driver on ParticleMassTransfer's own scale, the
+            # same array-baked-as-custom-property technique
+            # add_orbital_rotation_driver already uses for
+            # "binaryOmegaOrbNormalized" (an object-transform property can't
+            # sample an animated image texture directly).
+            empty["massTransferMdotArray"] = mdot_raw_array.tolist()
 
-            stream = tulips3dGeometrySimple.make_mass_transfer_stream_mesh(
-                empty.name + "_mass_transfer_stream")
-            stream.select_set(True)
+            # --- Mass-transfer PARTICLE stream (Ben: "I want the donor to
+            # emit particles towards the accretor... nr of particles should
+            # be proportional to the mass transfer... governed by the
+            # potential you calculated... start with a slow launch seed so
+            # that particles get captured (through a rosette)... let's take
+            # out the Coriolis force... show the mass transfer between the
+            # stars") - built from a pre-baked trajectory pool (see
+            # DataPrepTulips3D.mass_transfer_particles.bake_particle_pool /
+            # generate_nodes.add_geo_nodes_particle_pool's own docstrings for
+            # the two-clock design). Reuses this same block's mdot
+            # calibration (mdot_data_min/max) for the particles' live count.
+            pool_info = d1[key.dir_structure].get(key.particle_pool_filename)
+            if CREATE_MASS_TRANSFER_PARTICLES and pool_info:
+                pool_exr_path = os.path.join(text_path1, pool_info["filename"])
+                particles = tulips3dGeometrySimple.make_particle_pool_mesh(
+                    empty.name + "_mass_transfer_particles", n_particles=pool_info["n_particles"])
+                particles.select_set(True)
+                empty.select_set(True)
+                bpy.context.view_layer.objects.active = empty
+                bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+                bpy.ops.object.select_all(action='DESELECT')
+
+                generate_nodes.add_geo_nodes_particle_pool(
+                    particles,
+                    pool_texture_path=pool_exr_path,
+                    pool_x_max_value=pool_info["x_max_value"], pool_y_max_value=pool_info["y_max_value"],
+                    pool_z_max_value=pool_info["z_max_value"],
+                    n_particles=pool_info["n_particles"], n_local_steps=pool_info["n_local_steps"],
+                    n_keyframes=pool_info["n_keyframes"], n_frames_total=d1.get(key.t_resolution, 498),
+                    r1_texture_path=r1_exr_path, r1_texture_max_value=r1_exr_max_val,
+                    mdot_texture_path=mdot_exr_path_stream, mdot_texture_max_value=mdot_exr_max_val_stream,
+                    mdot_data_min=mdot_data_min, mdot_data_max=mdot_data_max,
+                    nr_of_files=d1.get(key.t_resolution, 498),
+                    binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                    rate_source_obj=empty, flow_speed_source_obj=empty)
+
+                particles.data.materials.append(
+                    generate_nodes.create_material_particle_pool(particles.name + "_mat"))
+                generate_nodes.add_visibility_toggle_driver(particles, empty, "showMassTransferParticles")
+            elif not CREATE_MASS_TRANSFER_PARTICLES:
+                print("Mass transfer particle stream disabled (CREATE_MASS_TRANSFER_PARTICLES=False) - "
+                      "use the donor->accretor guide line as a Curve Guide force field instead.")
+            else:
+                print("Warning: particle pool data not found in prepped data - "
+                      "mass transfer particle stream not created.")
+        else:
+            print("Warning: 'log_abs_mdot' and/or r1/r2 not found in prepped data - "
+                  "mass transfer mdot calibration not available.")
+
+        # ---------------------------------------------
+        # DONOR->ACCRETOR GUIDE LINE - a real Blender Curve object with a
+        # genuine 2-point Bezier spline, positioned via ordinary property
+        # DRIVERS on the spline's own point/handle coordinates (NOT a
+        # Geometry Nodes modifier, unlike every other object built in
+        # this function) - Ben: "add ... a BezierCurve that is straight
+        # and has one endpoint fixed on star1 and the other endpoint on
+        # star2 ... I want a bezier curve, because I want to make it into
+        # a Force Field using Curve Guide. That is not possible like this
+        # because the line is generated by geometry nodes and has no
+        # vertices" - see add_donor_accretor_line_drivers's own docstring
+        # for the full "drivers can't sample an image texture, so a
+        # SCRIPTED driver reads image.pixels directly in Python instead"
+        # explanation. (Briefly changed to run star1's own surface -> the
+        # L1 point instead, then reverted back to star1->star2 - Ben:
+        # "can you then revert a previous change for the curve... I want
+        # it again from M1 to M2 now.") Independent of mdot/log_abs_mdot
+        # (unlike the funnel/particles above) - only needs each star's own
+        # distance-from-CM + own-radius textures, both unconditionally
+        # available whenever r1/r2 themselves are.
+        if r1_exr_path is not None and r2_exr_path is not None:
+            donor_line = tulips3dGeometrySimple.make_donor_accretor_line(
+                empty.name + "_donor_accretor_line")
+            donor_line.select_set(True)
             empty.select_set(True)
             bpy.context.view_layer.objects.active = empty
             bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
             bpy.ops.object.select_all(action='DESELECT')
 
-            generate_nodes.add_geo_nodes_mass_transfer_stream(
-                stream,
+            generate_nodes.add_donor_accretor_line_drivers(
+                donor_line,
                 r1_texture_path=r1_exr_path, r1_texture_max_value=r1_exr_max_val,
                 r2_texture_path=r2_exr_path, r2_texture_max_value=r2_exr_max_val,
                 radius1_texture_path=Rmax1_exr_path, radius1_texture_max_value=Rmax1_exr_max_val,
                 radius2_texture_path=Rmax2_exr_path, radius2_texture_max_value=Rmax2_exr_max_val,
-                mdot_texture_path=mdot_exr_path_stream, mdot_texture_max_value=mdot_exr_max_val_stream,
-                mdot_data_min=mdot_data_min, mdot_data_max=mdot_data_max,
                 nr_of_files=d1.get(key.t_resolution, 498),
-                thickness_source_obj=empty,
                 binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
 
-            stream.data.materials.append(
-                generate_nodes.create_material_mass_transfer_stream(stream.name + "_mat"))
+            donor_line.data.materials.append(
+                generate_nodes.create_material_donor_accretor_line(donor_line.name + "_mat"))
+
+            # Curve-native thickness (data.bevel_depth, not a geo-nodes
+            # Set Curve Radius) - same two-variable combined-driver shape
+            # as add_geo_nodes_l1_marker's own marker_scale_node, so one
+            # sidebar slider (donorAccretorLineRadius) resizes it,
+            # combined with the shared binaryScale.
+            dr_bevel = donor_line.data.driver_add("bevel_depth").driver
+            var_radius = dr_bevel.variables.new()
+            var_radius.name = "radius"
+            var_radius.targets[0].id_type = 'OBJECT'
+            var_radius.targets[0].id = empty
+            var_radius.targets[0].data_path = "donorAccretorLineRadius"
+            var_scale3 = dr_bevel.variables.new()
+            var_scale3.name = "scale"
+            var_scale3.targets[0].id_type = 'OBJECT'
+            var_scale3.targets[0].id = empty
+            var_scale3.targets[0].data_path = "binaryScale"
+            dr_bevel.expression = f"{BLENDER_STAR_SCALE} * radius * scale"
+
+            generate_nodes.add_visibility_toggle_driver(donor_line, empty, "showDonorAccretorLine")
+
+            # --- Particle system on the donor + Curve Guide field on the
+            # line above, so a real Blender-physics mass-transfer stream
+            # is ready to go with no manual setup - Ben: "When creating a
+            # binary visualisation, I want a particle system on the donor
+            # star and set gravity in the Field Weights by default to
+            # zero. Then put a Force Field, type=Curve Guide, on the
+            # Donor-Accretor line." Verified directly (headless) that a
+            # particle system added to ob_star1 gets its own modifier
+            # placed AFTER ob_star1's existing Geometry Nodes modifier in
+            # the stack, so particles emit from the star's real
+            # EVALUATED (properly scaled/positioned) surface - not the
+            # tiny unit-sphere base mesh - matching donor_line's own
+            # real-world position exactly (both ultimately trace back to
+            # the same object.location fix - see
+            # [[tulips3d-star-force-field-location]]). Everything else
+            # about the particle system/field is left at Blender's own
+            # defaults - only gravity and the field type were actually
+            # requested.
+            #
+            # Particle system: added directly via obj.modifiers.new(type=
+            # 'PARTICLE_SYSTEM') - a pure data-API call, NOT
+            # bpy.ops.object.particle_system_add() - a real bug found in
+            # Ben's own interactive Blender session (IndexError on
+            # ob_star1.particle_systems[-1]): the operator's own poll()
+            # depends on the target object being properly
+            # selected/active in the CURRENT context, which held up in a
+            # totally fresh headless scene but silently no-op'd
+            # ('CANCELLED', nothing added) in Ben's real session even
+            # after first adding an explicit select_all/select_set fix -
+            # switching to the modifier-API call sidesteps context/
+            # selection/poll entirely (verified directly: works even
+            # with no active object and nothing selected at all).
+            # Creating the modifier this way appends it to the END of
+            # obj.modifiers, same as the operator - still lands AFTER
+            # ob_star1's existing Geometry Nodes modifier, so particles
+            # still emit from the star's real evaluated surface exactly
+            # as before (re-verified).
+            # Instance-object sphere the particles render as - Ben: "add
+            # a UV Sphere to the scene. Call the sphere object
+            # 'ParticleMassTransfer' and add it to the Binary empty
+            # object in the outliner. Place the ParticleMassTransfer
+            # object at z=100 out of sight." A literal, non-prefixed
+            # name (unlike every other object here, which gets
+            # empty.name-prefixed) per Ben's own explicit naming -
+            # reuses tulips3dGeometrySimple.make_sphere (the same
+            # helper the L1/L2/L3 markers already use), which also
+            # handles deleting a stale old one on rebuild.
+            particle_instance_ob = tulips3dGeometrySimple.make_sphere("ParticleMassTransfer", 1.0)
+            particle_instance_ob.select_set(True)
+            empty.select_set(True)
+            bpy.context.view_layer.objects.active = empty
+            bpy.ops.object.parent_set(type='OBJECT', keep_transform=False)
+            bpy.ops.object.select_all(action='DESELECT')
+            particle_instance_ob.location = (0.0, 0.0, 100.0)
+            # Scale is now LIVE, not a static (0.2, 0.2, 0.2) constant -
+            # Ben: "add a mass transfer threshold to the UI sidebar...
+            # When mdot is below this threshold set the scale... to
+            # 0.0. When it is above or equal to the threshold set the
+            # scale to (0.2, 0.2, 0.2)." Needs this frame's own baked
+            # mdot array (see just above) - falls back to the previous
+            # static (0.2, 0.2, 0.2) if that data wasn't available at all
+            # (e.g. log_abs_mdot missing from this dataset).
+            if mdot_raw_array is not None:
+                generate_nodes.add_mass_transfer_particle_scale_driver(particle_instance_ob, empty)
+            else:
+                particle_instance_ob.scale = (0.2, 0.2, 0.2)
+                print("Warning: 'log_abs_mdot' not found in prepped data - "
+                      "ParticleMassTransfer scale left at a static (0.2, 0.2, 0.2), "
+                      "not gated by the Mdot Threshold.")
+            particle_instance_ob.data.materials.clear()
+            particle_instance_ob.data.materials.append(
+                generate_nodes.create_material_particle_mass_transfer(
+                    particle_instance_ob.name + "_mat", emission_strength_source_obj=empty))
+
+            mod = ob_star1.modifiers.new(name="ParticleSystem", type='PARTICLE_SYSTEM')
+            donor_psys = mod.particle_system
+            donor_psys.name = "MassTransferParticles"
+            donor_psys.settings.name = ob_star1.name + "_mass_transfer_particles"
+            donor_psys.settings.effector_weights.gravity = 0.0
+            # Render each particle as the ParticleMassTransfer sphere
+            # above (Ben: "set the Render option 'Render as' to
+            # object... put the ParticleMassTransfer object into the
+            # 'Instance Object' setting. Set 'Scale Randomness' to 0.8
+            # by default. Set the 'Scale' to 0.01 by default.")
+            donor_psys.settings.render_type = 'OBJECT'
+            donor_psys.settings.instance_object = particle_instance_ob
+            donor_psys.settings.particle_size = 0.02
+            donor_psys.settings.size_random = 0.8
+            # Ben: "In the particle system set Number to 10000" - the
+            # Emission panel's own particle count.
+            donor_psys.settings.count = 10000
+
+            # Force Field: unlike the particle system above, there is no
+            # data-API way to create a NEW FieldSettings on an object
+            # (obj.field is None until an operator instantiates it) -
+            # forcefield_toggle() is genuinely required here. Still
+            # apply the same "select AND make active" fix as before for
+            # this one, since its own poll does need that.
+            bpy.ops.object.select_all(action='DESELECT')
+            donor_line.select_set(True)
+            bpy.context.view_layer.objects.active = donor_line
+            bpy.ops.object.forcefield_toggle()
+            if donor_line.field is None:
+                print("Warning: bpy.ops.object.forcefield_toggle() did not add a Force Field to "
+                      f"'{donor_line.name}' - Curve Guide field not created.")
+            else:
+                donor_line.field.type = 'GUIDE'
+                # Ben: "By default set the clumping in the force field of
+                # the donor-acc line to 0.8" - guide_clump_amount is what
+                # actually pulls guided particles IN toward the curve
+                # (without it, a particle keeps its own perpendicular
+                # offset from the curve for its whole life instead of
+                # converging onto it - see the earlier "particles don't
+                # follow the curve" investigation).
+                donor_line.field.guide_clump_amount = 0.8
+                # Ben: "In the Force Field of the Binary_donor_acc_line
+                # set by default Free to 0.04 and Shape to -0.22."
+                donor_line.field.guide_free = 0.04
+                donor_line.field.guide_clump_shape = -0.22
+            bpy.ops.object.select_all(action='DESELECT')
         else:
-            print("Warning: 'log_abs_mdot' and/or r1/r2 not found in prepped data - "
-                  "mass transfer stream not created.")
+            print("Warning: 'r1'/'r2' not found in prepped data - donor->accretor line not created.")
 
         # ---------------------------------------------
         # ROCHE POTENTIAL SURFACE - prototype "landscape" visualization of the
@@ -655,7 +1102,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                 r1_texture_path=r1_exr_path, r1_texture_max_value=r1_exr_max_val,
                 nr_of_files=d1.get(key.t_resolution, 498),
                 height_scale=3.0, z_offset=1.0,
-                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                radial_scale_mode_source_obj=empty)
 
             # Slot 0: the solid surface look (Ben: "when the wireframe is
             # solid, give it a 0.95 transparency and give it a yellow
@@ -732,6 +1180,13 @@ class tulips3d_create_binary(bpy.types.Operator):
                     generate_nodes.add_visibility_toggle_driver(l1_marker, empty, "showLPointMarkers")
 
                 for rl_sphere, suffix in ((RL_sphere1, "1"), (RL_sphere2, "2")):
+                    # Same missing-guard bug as create_frame_index_display/
+                    # create_star_label (found via code review, not a user
+                    # report) - this is the one object in the whole file
+                    # created via .copy() rather than one of
+                    # tulips3dGeometrySimple's own helpers, so it never got
+                    # this check either.
+                    tulips3dGeometrySimple.delete_existing_object(rl_sphere.name + "_L1_equipotential")
                     ring = rl_sphere.copy()
                     ring.data = rl_sphere.data.copy()
                     ring.name = rl_sphere.name + "_L1_equipotential"
@@ -795,7 +1250,8 @@ class tulips3d_create_binary(bpy.types.Operator):
                         r1_texture_path=r1_exr_path, r1_texture_max_value=r1_exr_max_val,
                         nr_of_files=d1.get(key.t_resolution, 498),
                         height_scale=3.0, z_offset=1.0,
-                        binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE)
+                        binary_scale_source_obj=empty, base_mesh_radius=BLENDER_STAR_SCALE,
+                        radial_scale_mode_source_obj=empty)
 
                     # Lift the L2/L3 marker itself onto the landscape too, same
                     # reasoning/formula as the L1 marker above.
@@ -890,24 +1346,28 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
     )
 
     def execute(self, context):
-        settings = context.scene.Tulips3DSettingsUI 
+        settings = context.scene.Tulips3DSettingsUI
         print(f"Creating star profile for {self.star_name}")
+
+        setup_compositor_bloom(context.scene)
 
         if self.star_name == "star1":
             ob_name = settings.ob_name_star1
             directory = settings.dir_path_star1
             nr_Th = settings.mesh_th_nr_steps_star1
+            nr_R = settings.mesh_r_nr_steps_star1
         elif self.star_name == "star2":
             ob_name = settings.ob_name_star2
             directory = settings.dir_path_star2
             nr_Th = settings.mesh_th_nr_steps_star2
+            nr_R = settings.mesh_r_nr_steps_star2
 
         d = load_from_pickle(os.path.join(directory, "MESA_data_dict.pkl"))
 
         ob = tulips3dGeometrySimple.make_star_pie(\
             ob_name=ob_name,\
             R=BLENDER_STAR_SCALE, \
-            nr_R = d[key.r_resolution], \
+            nr_R = nr_R, \
             nr_Th = nr_Th, \
             texture_path="",\
             phi_start = 0.0, phi_step=30.0/360*2*np.pi, \
@@ -1017,7 +1477,7 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
                 radius_texture_path=Rmax_exr_path, radius_texture_max_value=Rmax_exr_max_val,
                 nr_of_files=d.get(key.t_resolution, 498),
                 binary_scale_source_obj=ob, base_mesh_radius=BLENDER_STAR_SCALE,
-                arrow_scale_source_obj=ob)
+                arrow_scale_source_obj=ob, radial_scale_mode_source_obj=ob)
 
             arrow.data.materials.append(
                 generate_nodes.create_material_rotation_arrow(arrow.name + "_mat"))
@@ -1124,7 +1584,7 @@ def update_profile(scene, context):
             # modifier (the "Profile Color Image" node), not in the material -
             # see create_material_profile's docstring for why.
             profile_path2 = get_profile_texture_path(ob.parent, directory, selected_profile)
-            print("Update succes: ", generate_nodes.update_geo_nodes_profile_color(ob, profile_path2))
+            print("Update succes: ", generate_nodes.update_geo_nodes_profile_color(ob, profile_path2, is_chem=(selected_profile == "chem")))
 
 
 # ######################################################
@@ -1171,17 +1631,42 @@ class Tulips3DSettingsUI(bpy.types.PropertyGroup):
 
     mesh_th_nr_steps_star1 : IntProperty(
         name="Theta #steps mesh star 1",
-        description="",
+        description="Number of angular (theta) steps in the pie mesh for star 1 - more steps means a finer angular grid, at the cost of more vertices",
         default=50,
-        # min=3,
-        # max=256,
+        min=3,
+        max=256,
     )
     mesh_th_nr_steps_star2 : IntProperty(
         name="Theta #steps mesh star 2",
-        description="",
+        description="Number of angular (theta) steps in the pie mesh for star 2 - more steps means a finer angular grid, at the cost of more vertices",
         default=50,
-        # min=3,
-        # max=256,
+        min=3,
+        max=256,
+    )
+
+    # Ben: "what sets the amount vertices of the mesh in the radial and
+    # theta direction? Could you add an option to select how many
+    # vertices I get in both these directions?" Radial ring count
+    # (make_pie_side's own nr_R) used to be sourced straight from the
+    # baked data's own r_resolution (dataprep-time pixel count of the
+    # profile/radius textures) - decoupled from that here since the pie
+    # mesh's per-vertex radius/theta sampling is fully continuous
+    # (normalized fraction-of-current-radius, not a texture pixel index -
+    # see add_geo_nodes_profile), so the mesh's own vertex density has
+    # never actually needed to match the baked texture's resolution.
+    mesh_r_nr_steps_star1 : IntProperty(
+        name="Radial #steps mesh star 1",
+        description="Number of radial rings in the pie mesh for star 1 - more steps means a finer radial grid, at the cost of more vertices. Independent of the baked data's own r_resolution",
+        default=50,
+        min=3,
+        max=256,
+    )
+    mesh_r_nr_steps_star2 : IntProperty(
+        name="Radial #steps mesh star 2",
+        description="Number of radial rings in the pie mesh for star 2 - more steps means a finer radial grid, at the cost of more vertices. Independent of the baked data's own r_resolution",
+        default=50,
+        min=3,
+        max=256,
     )
 
     # Ben: "add a texture to the outside of the stars, which is then
@@ -1221,6 +1706,8 @@ class VIEW3D_PT_tulips3d_read_dir_panel(bpy.types.Panel):
 
         col.prop(settings, "ob_name_star1")
         col.prop(settings, "dir_path_star1")
+        col.prop(settings, "mesh_r_nr_steps_star1")
+        col.prop(settings, "mesh_th_nr_steps_star1")
 
         col.separator()
         op_star1 = col.operator("object.tulips3d_create_star_profile_pie", icon='MESH_CUBE')
@@ -1233,6 +1720,8 @@ class VIEW3D_PT_tulips3d_read_dir_panel(bpy.types.Panel):
         col = layout.column()
         col.prop(settings, "ob_name_star2")
         col.prop(settings, "dir_path_star2")
+        col.prop(settings, "mesh_r_nr_steps_star2")
+        col.prop(settings, "mesh_th_nr_steps_star2")
 
         col.separator()
         op_star2 = col.operator("object.tulips3d_create_star_profile_pie", icon='MESH_CUBE')
@@ -1303,21 +1792,26 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 # Radial scale currently in effect for this object - Ben:
                 # "for both the binary and profile objects also include
                 # the radial scale (Rsun or Mass) that is used for the
-                # object." Binary star_sph/rochelobe_sph objects have no
-                # mass<->Rsun toggle at all (always physical Rsun); the
-                # single-star pie/outer_sph objects read their own
-                # shared "empty" parent's useRsunRadialCoordinate. Only
-                # meaningful for these specific object types - every other
-                # binary object (potential surface, mass-transfer stream,
-                # labels, markers, rotation arrows, ...) simply has no
-                # radial-scale concept of its own, so this line is omitted
-                # for them (radial_scale_label stays None).
+                # object" - then, once a third mode (log(R)) was added:
+                # "This should work for both the pies as well as the
+                # binary visualisations." Both the single-star pie/
+                # outer_sph objects AND the binary's own star_sph object
+                # now read the SAME shared parent's radialCoordinateMode.
+                # rochelobe_sph is NOT included here despite the name's
+                # similarity - it's a per-vertex shape-texture-deformed
+                # Roche-potential-equipotential tube (add_geo_nodes_profile's
+                # shape_texture_path branch), not a single overall-size
+                # value at all, so this toggle simply doesn't apply to it.
+                # Every OTHER binary object (potential surface, mass-
+                # transfer stream, labels, markers, rotation arrows, ...)
+                # likewise has no radial-scale concept of its own, so this
+                # line is omitted for all of them (radial_scale_label stays
+                # None).
                 radial_scale_label = None
-                if 'pie_type' in context.object.keys():
-                    if context.object['pie_type'] in ("star_sph", "rochelobe_sph"):
-                        radial_scale_label = "Rsun"
-                    elif context.object['pie_type'] in ("pie", "outer_sph") and context.object.parent is not None:
-                        radial_scale_label = "Rsun" if context.object.parent.useRsunRadialCoordinate else "Mass"
+                if 'pie_type' in context.object.keys() and context.object['pie_type'] in ("star_sph", "pie", "outer_sph") \
+                        and context.object.parent is not None:
+                    radial_scale_label = context.object.parent.bl_rna.properties["radialCoordinateMode"].enum_items[
+                        context.object.parent.radialCoordinateMode].name
                 if radial_scale_label is not None:
                     col.label(text = f"  Radial scale: {radial_scale_label}")
 
@@ -1326,7 +1820,7 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 col.label(text = "MESA Profile: ")
                 col.prop(ob, "mesaProfileEnum")
                 if context.object.parent is not None:
-                    col.prop(context.object.parent, "useRsunRadialCoordinate")
+                    col.prop(context.object.parent, "radialCoordinateMode")
                     # Same shared Object.binaryScale property/driver the
                     # binary system uses (see add_geo_nodes_profile's
                     # binary_scale_source_obj) - reused here rather than
@@ -1387,6 +1881,17 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 col.prop(binary_empty, "binaryScale")
                 col.prop(binary_empty, "rotateAroundCM")
                 col.prop(binary_empty, "rotationSpeed")
+                # Radial Scale is deliberately NOT exposed here (Ben: "you
+                # can disable the Radial Scale setting in the binary case
+                # ... set it by default to Physical Radius in Rsun") -
+                # tulips3d_create_binary locks binary_empty.
+                # radialCoordinateMode to 'RSUN' at creation time instead
+                # of leaving it user-adjustable; the underlying switch
+                # mechanism (add_radial_scale_switch) stays fully wired up
+                # for every object in the binary, just fixed to this one
+                # mode. The single-star pie's own "MESA Profile" section
+                # still exposes its own radialCoordinateMode control,
+                # unaffected - see [[tulips3d-radial-scale-system-wide]].
 
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Star options")
@@ -1415,7 +1920,17 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
 
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Mass Transfer")
-                col.prop(binary_empty, "massTransferThickness")
+                col.prop(binary_empty, "showDonorAccretorLine")
+                col.prop(binary_empty, "donorAccretorLineRadius")
+                col.prop(binary_empty, "massTransferParticleThreshold")
+                col.prop(binary_empty, "massTransferParticleEmissionStrength")
+                # showMassTransferParticles/massTransferFlowSpeed/
+                # massTransferMdotThreshold stay registered (the dormant
+                # CR3BP particle-pool code still reads them - see
+                # CREATE_MASS_TRANSFER_PARTICLES's own comment) but are
+                # left out of the sidebar since, with the pool disabled,
+                # they currently control nothing visible - re-add rows here
+                # if the pool is ever re-enabled.
 
 # ######################################################
 # REGISTERING AND STUFF
@@ -1442,6 +1957,10 @@ def register():
     # prompt for scripted drivers, unlike a function defined inside the
     # .blend itself would.
     bpy.app.driver_namespace['tulips3d_orbital_rotation_lookup'] = generate_nodes.tulips3d_orbital_rotation_lookup
+    bpy.app.driver_namespace['tulips3d_mass_transfer_particle_scale_lookup'] = generate_nodes.tulips3d_mass_transfer_particle_scale_lookup
+    bpy.app.driver_namespace['tulips3d_radial_coordinate_mode_index'] = generate_nodes.tulips3d_radial_coordinate_mode_index
+    bpy.app.driver_namespace['tulips3d_donor_accretor_line_x'] = generate_nodes.tulips3d_donor_accretor_line_x
+    bpy.app.driver_namespace['tulips3d_star_center_x'] = generate_nodes.tulips3d_star_center_x
 
     # The enum needs to be linked to the object (not scene), to update propertly
     # https://harlepengren.com/how-to-make-a-dynamic-dropdown-in-blender-python/
@@ -1454,21 +1973,37 @@ def register():
     # "pie" and "outer_sph" sub-objects are its children - see
     # make_star_pie/tulips3d_create_star_profile_pie). No update= callback
     # needed: generate_nodes.add_geo_nodes_profile puts a driver directly
-    # on each sub-object's own GeometryNodeSwitch (built separately per
-    # object, but reading this same property) selecting whether the WHOLE
-    # OBJECT's size is driven by the "Rmax_Rsun" (physical radius) or
-    # "Rmax" (mass-coordinate) baked texture, so Blender's dependency graph
-    # propagates a change to both sub-objects automatically. Ben: "the
-    # data_5.0_Rmax.exr texture contains the radius in units of mass. That
-    # is a typical way to look at stars and how they evolve over time...
-    # make the toggle change these textures... only available for the star
-    # pies... leave the binary visualisation untouched." Default False
-    # (mass coordinate) matches this addon's original, pre-existing
-    # single-star pie behavior (before Rmax_Rsun was ever wired in at all).
-    bpy.types.Object.useRsunRadialCoordinate = bpy.props.BoolProperty(
-        name="Rsun Radial Coordinate",
-        description="Scale the whole profile pie by its physical radius (Rmax_Rsun) instead of the mass-coordinate max (Rmax)",
-        default=False,
+    # on each sub-object's own GeometryNodeIndexSwitch (built separately
+    # per object, but reading this same property via a SCRIPTED driver
+    # calling generate_nodes.tulips3d_radial_coordinate_mode_index)
+    # selecting whether the WHOLE OBJECT's size is driven by the "Rmax"
+    # (mass-coordinate), "Rmax_Rsun" (physical radius), or log10(Rmax_Rsun)
+    # baked texture, so Blender's dependency graph propagates a change to
+    # every object sharing this property automatically. Ben originally:
+    # "the data_5.0_Rmax.exr texture contains the radius in units of mass.
+    # That is a typical way to look at stars and how they evolve over
+    # time... make the toggle change these textures... only available for
+    # the star pies... leave the binary visualisation untouched" (hence
+    # this was a plain BoolProperty, useRsunRadialCoordinate, at first) -
+    # then: "add a third option (in the sidebar make it a dropdown
+    # option), namely the log(R)... This way the true radius can be
+    # visualized over the huge spatial scales of the star during
+    # evolution", immediately followed by "This should work for both the
+    # pies as well as the binary visualisations" - hence an EnumProperty
+    # (a real dropdown, unlike a bool) now shared by every radius-scaled
+    # object in this addon, single-star OR binary. Default 'MASS' matches
+    # useRsunRadialCoordinate's own old default=False (mass coordinate) -
+    # this addon's original, pre-existing single-star pie behavior (before
+    # Rmax_Rsun was ever wired in at all).
+    bpy.types.Object.radialCoordinateMode = bpy.props.EnumProperty(
+        name="Radial Scale",
+        description="What the whole object's size represents",
+        items=[
+            ('MASS', "Mass Coordinate", "Size represents the interior mass coordinate (Rmax) - a common way to visualize stellar structure/evolution"),
+            ('RSUN', "Physical Radius (Rsun)", "Size represents the true physical radius, in solar radii"),
+            ('LOGR', "log10(R) [Rsun]", "Size represents log10 of the physical radius in solar radii - compresses the huge radius changes a star goes through during its evolution (e.g. main sequence to giant) onto a comparable visual scale"),
+        ],
+        default='MASS',
     )
 
     # Lives on the shared "Binary" empty. No update= callback needed:
@@ -1478,7 +2013,7 @@ def register():
     bpy.types.Object.showPotentialGrid = bpy.props.BoolProperty(
         name="Show Potential Grid",
         description="Show or hide the Roche potential surface (wireframe landscape)",
-        default=True,
+        default=False,
     )
 
     # Also lives on the shared "Binary" empty. No update= callback needed:
@@ -1503,7 +2038,7 @@ def register():
     bpy.types.Object.showEquipotentialLines = bpy.props.BoolProperty(
         name="Show Equipotential Lines",
         description="Show or hide the L1/L2/L3 equipotential lines drawn on the potential grid",
-        default=True,
+        default=False,
     )
 
     # Radius of the Roche lobe curve's circular tube cross-section, as a
@@ -1552,7 +2087,7 @@ def register():
     bpy.types.Object.showRocheLobeDroplets = bpy.props.BoolProperty(
         name="Show Roche Lobe Droplets",
         description="Show or hide the full-3D transparent Roche lobe droplet surfaces",
-        default=True,
+        default=False,
     )
 
     # Lives on the shared "Binary" empty (one value for both stars'
@@ -1570,18 +2105,124 @@ def register():
         max=1.0,
     )
 
-    # Also lives on the shared "Binary" empty, same pattern as
-    # rochelobeThickness/lPointMarkerScale above. No update= callback
-    # needed: generate_nodes.add_geo_nodes_mass_transfer_stream puts a
-    # driver directly on the stream's Transform Y/Z Scale reading this same
-    # property (combined with binaryScale). Ben: "make a connection between
-    # the two stars ... that visualizes the mass transfer."
-    bpy.types.Object.massTransferThickness = bpy.props.FloatProperty(
-        name="Thickness",
-        description="Girth of the mass-transfer stream connecting the two stars, as a fraction of the star's base mesh radius",
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts drivers directly on
+    # the line object's hide_viewport/hide_render reading this property.
+    # Ben: "add ... a BezierCurve that is straight and has one endpoint
+    # fixed on star1 and the other endpoint on star2." (Briefly changed
+    # to end at the L1 point instead, then reverted back to star2 - Ben:
+    # "I want it again from M1 to M2 now.")
+    bpy.types.Object.showDonorAccretorLine = bpy.props.BoolProperty(
+        name="Show Donor-Accretor Line",
+        description="Show a straight guide line from the donor's (star 1's) surface to the accretor's (star 2's) surface",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # a driver directly on the line's own curve.bevel_depth (Curve-native
+    # thickness, not a geo-nodes Set Curve Radius) reads this property
+    # combined with binaryScale - same two-variable driver shape as
+    # lPointMarkerScale above. Small default - a subtle guide line, not
+    # meant to visually dominate the scene.
+    bpy.types.Object.donorAccretorLineRadius = bpy.props.FloatProperty(
+        name="Donor-Accretor Line Radius",
+        description="Thickness of the straight donor->accretor guide line, as a fraction of the star's base mesh radius",
+        default=0.0,
+        min=0.0,
+        max=2.0,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts drivers directly on
+    # the particle object's hide_viewport/hide_render reading this property.
+    bpy.types.Object.showMassTransferParticles = bpy.props.BoolProperty(
+        name="Show Particles",
+        description="Show the mass-transfer particle stream (individual particles flying from the donor's L1 point to the accretor)",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_geo_nodes_particle_pool puts a driver directly on
+    # the particle geometry-nodes' visible-count Math node reading this
+    # property (combined with the baked mdot signal) - Ben: "the nr of
+    # particles should be proportional to the mass transfer (proportionality
+    # constant should be a setting)".
+    bpy.types.Object.massTransferParticleRate = bpy.props.FloatProperty(
+        name="Particle Rate",
+        description="Proportionality constant between mass-transfer rate and how many of the baked particles are shown at once (higher = more particles visible for the same mdot)",
         default=1.0,
-        min=0.01,
+        min=0.0,
         max=5.0,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_geo_nodes_particle_pool puts a driver directly on
+    # the fast scene-time-based local flight clock reading this property -
+    # deliberately SEPARATE from timeIndex (see that function's own
+    # docstring for why): this controls how fast particles visibly flow
+    # from L1 to the accretor in real Blender playback time, independent of
+    # which slow MESA frame/timeIndex is currently displayed.
+    bpy.types.Object.massTransferFlowSpeed = bpy.props.FloatProperty(
+        name="Particle Flow Speed",
+        description="How fast particles visibly fly from L1 to the accretor, in local flight steps per Blender frame - independent of Time Index",
+        default=1.0,
+        min=0.0,
+        max=20.0,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_geo_nodes_particle_pool puts a driver directly on
+    # a hard visibility gate (the particle pool's own visible-count Math
+    # node) reading this property - Ben: "there needs to be a whole stream
+    # of particles... let's say you get a stream of particles only when
+    # mdot is larger than 10^-7 (Msun/yr)". log_abs_mdot (the baked
+    # quantity this compares against) is already log10(Mdot [Msun/yr]), so
+    # this threshold is expressed the same way (log10, not linear Msun/yr)
+    # for consistency with the underlying data and to avoid a fiddly
+    # ~1e-7-scale linear slider - default -7.0 matches Ben's own suggested
+    # value exactly. Untouched, just unused while the pool itself is
+    # disabled (CREATE_MASS_TRANSFER_PARTICLES).
+    bpy.types.Object.massTransferMdotThreshold = bpy.props.FloatProperty(
+        name="Mdot Threshold (log10 Msun/yr)",
+        description="Minimum log10(mass-transfer rate [Msun/yr]) for the mass-transfer particle stream to be visible at all - below this, no particles are shown regardless of Particle Rate. -7 = 1e-7 Msun/yr",
+        default=-7.0,
+        min=-20.0,
+        max=0.0,
+    )
+
+    # Lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.add_mass_transfer_particle_scale_driver puts SCRIPTED
+    # drivers directly on ParticleMassTransfer's own scale_x/y/z reading
+    # this property (plus a per-frame log_abs_mdot array baked onto the
+    # empty at creation time) - Ben: "add a mass transfer threshold to the
+    # UI sidebar... Default it to -5... When mdot is below this threshold
+    # set the scale... to 0.0. When it is above or equal to the threshold
+    # set the scale to (0.2, 0.2, 0.2)." Same log10(Msun/yr) convention as
+    # massTransferMdotThreshold above (a separate, currently-active control
+    # for the LIVE ParticleMassTransfer sphere, not the dormant CR3BP
+    # particle pool that one gates).
+    bpy.types.Object.massTransferParticleThreshold = bpy.props.FloatProperty(
+        name="Particle Threshold (log10 Msun/yr)",
+        description="Minimum log10(mass-transfer rate [Msun/yr]) for the ParticleMassTransfer instance sphere to be visible - below this, its scale is forced to 0. -5 = 1e-5 Msun/yr",
+        default=-5.0,
+        min=-20.0,
+        max=0.0,
+    )
+
+    # Also lives on the shared "Binary" empty. No update= callback needed:
+    # generate_nodes.create_material_particle_mass_transfer puts a driver
+    # directly on ParticleMassTransfer's own Emission shader Strength input
+    # reading this property, same simple value=property pattern as
+    # starEmissionStrength above - Ben: "add the Emission Strength from the
+    # shader of the ParticleMassTransfer object into the Sidebar... Place
+    # it under the Mass Transfer section." Default matches the shader's own
+    # previous hardcoded default (15.0).
+    bpy.types.Object.massTransferParticleEmissionStrength = bpy.props.FloatProperty(
+        name="Particle Emission Strength",
+        description="Strength of the ParticleMassTransfer instance sphere's own glow Emission shader",
+        default=15.0,
+        min=0.0,
+        max=500.0,
     )
 
     # Lives on the shared "Binary" empty (one value for the whole system). No
@@ -1736,8 +2377,10 @@ def register():
     # Also lives on the shared "Binary" empty / star-pie root empty. No
     # update= callback needed: generate_nodes.add_geo_nodes_rotation_arrow
     # puts a driver directly on a GeometryNodeSwitch reading this same
-    # property (same pattern as add_geo_nodes_profile's own
-    # useRsunRadialCoordinate toggle). True (default) = each star's arrow
+    # property (same driver-based pattern add_geo_nodes_profile's own
+    # radialCoordinateMode toggle uses, though that one is a 3-way
+    # EnumProperty via a GeometryNodeIndexSwitch, not a plain bool). True
+    # (default) = each star's arrow
     # normalized to its OWN min/max rotation rate (always visible/legible);
     # False = both stars' arrows on one shared physical rad/s scale
     # (directly comparable, but a much-slower star's arrow can become
@@ -1772,8 +2415,8 @@ def unregister():
     # Remove the properties first
     if hasattr(bpy.types.Scene, "Tulips3DSettingsUI"):
         del bpy.types.Scene.Tulips3DSettingsUI
-    if hasattr(bpy.types.Object, "useRsunRadialCoordinate"):
-        del bpy.types.Object.useRsunRadialCoordinate
+    if hasattr(bpy.types.Object, "radialCoordinateMode"):
+        del bpy.types.Object.radialCoordinateMode
     if hasattr(bpy.types.Object, "showPotentialGrid"):
         del bpy.types.Object.showPotentialGrid
     if hasattr(bpy.types.Object, "potentialSurfaceWireframe"):
@@ -1790,8 +2433,22 @@ def unregister():
         del bpy.types.Object.rochelobeThickness
     if hasattr(bpy.types.Object, "lPointMarkerScale"):
         del bpy.types.Object.lPointMarkerScale
-    if hasattr(bpy.types.Object, "massTransferThickness"):
-        del bpy.types.Object.massTransferThickness
+    if hasattr(bpy.types.Object, "showDonorAccretorLine"):
+        del bpy.types.Object.showDonorAccretorLine
+    if hasattr(bpy.types.Object, "donorAccretorLineRadius"):
+        del bpy.types.Object.donorAccretorLineRadius
+    if hasattr(bpy.types.Object, "showMassTransferParticles"):
+        del bpy.types.Object.showMassTransferParticles
+    if hasattr(bpy.types.Object, "massTransferParticleRate"):
+        del bpy.types.Object.massTransferParticleRate
+    if hasattr(bpy.types.Object, "massTransferFlowSpeed"):
+        del bpy.types.Object.massTransferFlowSpeed
+    if hasattr(bpy.types.Object, "massTransferMdotThreshold"):
+        del bpy.types.Object.massTransferMdotThreshold
+    if hasattr(bpy.types.Object, "massTransferParticleThreshold"):
+        del bpy.types.Object.massTransferParticleThreshold
+    if hasattr(bpy.types.Object, "massTransferParticleEmissionStrength"):
+        del bpy.types.Object.massTransferParticleEmissionStrength
     if hasattr(bpy.types.Object, "binaryScale"):
         del bpy.types.Object.binaryScale
     if hasattr(bpy.types.Object, "rotateAroundCM"):
@@ -1818,6 +2475,10 @@ def unregister():
         del bpy.types.Object.rotationArrowThickness
 
     bpy.app.driver_namespace.pop('tulips3d_orbital_rotation_lookup', None)
+    bpy.app.driver_namespace.pop('tulips3d_mass_transfer_particle_scale_lookup', None)
+    bpy.app.driver_namespace.pop('tulips3d_radial_coordinate_mode_index', None)
+    bpy.app.driver_namespace.pop('tulips3d_donor_accretor_line_x', None)
+    bpy.app.driver_namespace.pop('tulips3d_star_center_x', None)
 
     for cls in reversed(classes):
         try:

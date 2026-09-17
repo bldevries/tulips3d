@@ -64,6 +64,17 @@ data_rochelobe_l2_ring = "data_rochelobe_l2_ring"
 data_rochelobe_l3_ring = "data_rochelobe_l3_ring"
 nr_theta_points_equipotential = "nr_Th_equipot"
 
+# Mass-transfer-stream particle pool - see
+# DataPrepTulips3D.blender_keys_prep's own copy of these same keys for the
+# full explanation (this file just mirrors it, same as every other key
+# above, so the addon can read what DataPrepTulips3D baked).
+data_particle_pool_trajectory = "data_particle_pool_trajectory"
+particle_pool_keyframe_indices = "particle_pool_keyframe_indices"
+particle_pool_n_particles = "particle_pool_n_particles"
+particle_pool_n_local_steps = "particle_pool_n_local_steps"
+particle_pool_local_dt = "particle_pool_local_dt"
+particle_pool_launch_speed = "particle_pool_launch_speed"
+
 dir_structure = "dir_structure"
 texture_dir = "texture_dir"
 data_t_r_filename = "dir_structure_data_t_r_filename"
@@ -74,6 +85,7 @@ rochelobe_shape_filename_2 = "dir_structure_rochelobe_shape_filename_2"
 rochelobe_potential_filename = "dir_structure_rochelobe_potential_filename"
 rochelobe_l2_ring_filename = "dir_structure_rochelobe_l2_ring_filename"
 rochelobe_l3_ring_filename = "dir_structure_rochelobe_l3_ring_filename"
+particle_pool_filename = "dir_structure_particle_pool_filename"
 
 is_binary = "is_binary"
 binary_nr = "binary_nr"

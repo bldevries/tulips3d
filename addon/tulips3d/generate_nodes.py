@@ -3,6 +3,7 @@ import bpy
 import math
 import os
 import numpy as np
+from . import tulips3dGeometrySimple
 
 
 # ######################################################
@@ -31,6 +32,25 @@ import numpy as np
 # DataPrepTulips3D.mesa_data_interp's "omega_orb" (now a plain per-frame
 # instantaneous rate, NOT integrated over real seconds).
 # ######################################################
+def tulips3d_radial_coordinate_mode_index(obj_name):
+    '''Registered in bpy.app.driver_namespace (see register()/unregister())
+    so a SCRIPTED driver on a GeometryNodeIndexSwitch's "Index" input can
+    call it by name - the standard technique for driving a node from an
+    EnumProperty (Object.radialCoordinateMode), which drivers can't read
+    as a plain numeric expression the way they can a float/bool property.
+    Ben: "add a third option (in the sidebar make it a dropdown option),
+    namely log(R)... This way the true radius can be visualized over the
+    huge spatial scales of the star during evolution" - MASS/RSUN/LOGR
+    map to index 0/1/2, matching the order add_geo_nodes_profile wires
+    its three parallel radius chains into the IndexSwitch. Defaults to 1
+    (RSUN) if the object or property is missing, matching this property's
+    own default.'''
+    obj = bpy.data.objects.get(obj_name)
+    if obj is None or not hasattr(obj, "radialCoordinateMode"):
+        return 1
+    return {"MASS": 0, "RSUN": 1, "LOGR": 2}.get(obj.radialCoordinateMode, 1)
+
+
 def tulips3d_orbital_rotation_lookup(obj_name, t, rotations_per_step):
     '''Registered in bpy.app.driver_namespace (see register()/unregister())
     so a SCRIPTED driver expression can call it by name. Computes the
@@ -122,6 +142,70 @@ def add_orbital_rotation_driver(obj):
 
 
 # ######################################################
+# Driver helper: shows/hides the ParticleMassTransfer instance sphere based
+# on whether the CURRENT frame's mass-transfer rate is at/above a live
+# threshold (Ben: "add a mass transfer threshold to the UI sidebar... When
+# mdot is below this threshold set the scale... to 0.0. When it is above or
+# equal to the threshold set the scale to (0.2, 0.2, 0.2)"). Same
+# array-baked-as-custom-property + SCRIPTED-driver-lookup shape as
+# add_orbital_rotation_driver/tulips3d_orbital_rotation_lookup above (an
+# object-TRANSFORM property, like rotation_euler there, can't sample an
+# animated image texture directly - see that function's own docstring - so
+# the whole per-frame log_abs_mdot array is stored directly as a custom
+# ID-property list on the source object instead, and read back through a
+# scripted driver).
+# ######################################################
+def tulips3d_mass_transfer_particle_scale_lookup(obj_name, t, threshold):
+    '''Registered in bpy.app.driver_namespace (see register()/unregister())
+    so a SCRIPTED driver expression can call it by name. Looks up the
+    per-frame log_abs_mdot array baked as a custom ID-property list
+    ("massTransferMdotArray") on the named object, linearly interpolates it
+    at time index t (same pixel/step-centered interpolation idea as every
+    other per-frame lookup in this file), and returns 0.2 if that value is
+    >= threshold, else 0.0 - matching Ben's exact "above or equal" wording.
+    Falls back to 0.2 (particles visible, the previous static default) if
+    the object or its array isn't found - defensive, should not normally
+    happen since the driver that calls this is only ever added alongside
+    the array.'''
+    obj = bpy.data.objects.get(obj_name)
+    if obj is None or "massTransferMdotArray" not in obj.keys():
+        return 0.2
+    arr = obj["massTransferMdotArray"]
+    n = len(arr)
+    if n < 1:
+        return 0.2
+    mdot_now = float(np.interp(t, np.arange(n), np.array(arr)))
+    return 0.2 if mdot_now >= threshold else 0.0
+
+
+def add_mass_transfer_particle_scale_driver(obj, source_obj):
+    '''Adds SCRIPTED drivers to obj's own scale_x/y/z (all three axes, per
+    Ben: "set the scale (for all x, y, z)"), each reading
+    source_obj.timeIndex and source_obj.massTransferParticleThreshold and
+    calling tulips3d_mass_transfer_particle_scale_lookup - see that
+    function's docstring for the lookup/threshold logic. Caller must first
+    set source_obj["massTransferMdotArray"] = list(mdot_raw_array) (a plain
+    Python list of floats - ID properties can't store numpy arrays
+    directly).'''
+    for i in range(3):
+        dr = obj.driver_add("scale", i).driver
+        dr.type = 'SCRIPTED'
+        var_t = dr.variables.new()
+        var_t.name = "time_index"
+        var_t.targets[0].id_type = 'OBJECT'
+        var_t.targets[0].id = source_obj
+        var_t.targets[0].data_path = "timeIndex"
+        var_thresh = dr.variables.new()
+        var_thresh.name = "threshold"
+        var_thresh.targets[0].id_type = 'OBJECT'
+        var_thresh.targets[0].id = source_obj
+        var_thresh.targets[0].data_path = "massTransferParticleThreshold"
+        dr.expression = (
+            f"tulips3d_mass_transfer_particle_scale_lookup('{source_obj.name}', time_index, threshold)"
+        )
+
+
+# ######################################################
 # Driver helper: lets one shared property (binaryScale, on the "Binary" empty)
 # live-rescale a node input across every object in a binary system at once.
 # ######################################################
@@ -136,6 +220,199 @@ def add_binary_scale_driver(socket, texture_max_value, source_obj, sign=1.0):
     var.targets[0].id = source_obj
     var.targets[0].data_path = "binaryScale"
     dr.expression = f"{texture_max_value} * {sign} * scale"
+
+# ######################################################
+# General-purpose Mass/Rsun/LogR radial-scale switch, extracted from
+# add_geo_nodes_profile's own star-radius chain (see radius_switch_node
+# there) so every OTHER Rsun-valued spatial quantity in the binary system
+# can respond to the same shared Object.radialCoordinateMode too - Ben:
+# "the radial scale you can set for the radius of the star, in the binary
+# vis it only applies to the star's radii, not to the other objects
+# (rochelobes, potentials, etc). Of course the spatial scale of all
+# elements in the binary system should scale with the set Radial Scale."
+# ######################################################
+def add_radial_scale_switch(node_group, raw_rsun_socket, \
+                             binary_scale_source_obj, radial_scale_mode_source_obj, \
+                             sign=1.0, base_mesh_radius=1.0, signed_position=False, \
+                             log_radius_offset=3.0, location=(0, 0)):
+    '''Takes `raw_rsun_socket` (a node OUTPUT already representing a
+    quantity in physical Rsun units - reconstructed from one or more
+    baked textures and combined via ordinary arithmetic BEFORE calling
+    this, e.g. combining a star's own distance-from-CM with its own
+    radius to get a surface point - log-compression has to be applied to
+    the final combined physical position, not separately to each
+    summand, since log(a)+log(b) != log(a+b)) and returns a
+    GeometryNodeIndexSwitch node whose own output represents that
+    quantity correctly converted into Blender units, switched between:
+    - RSUN (and MASS, which has no meaning for a system-level distance/
+      extent - there's no "enclosed mass" concept for e.g. an orbital
+      separation or an L1 distance, so MASS silently falls back to the
+      exact same linear chain as RSUN): raw_rsun * sign * binaryScale.
+    - LOGR: log10(|raw_rsun|)+log_radius_offset (floored at a tiny
+      epsilon first, to avoid log10(0)=-inf), re-signed via sign(raw_rsun)
+      if signed_position=True (for CM-relative positions that can be
+      negative, e.g. a star's own -X/+X side - a "symlog" transform,
+      preserving direction while compressing magnitude) or left unsigned
+      if signed_position=False (for quantities that are always positive
+      by construction - a size/thickness/extent); either way then *
+      sign * base_mesh_radius * binaryScale (the caller's own orientation
+      convention, same `sign` parameter add_binary_scale_driver already
+      exposes; base_mesh_radius only matters for an absolute position/
+      displacement operation like Set Position or Translation, which -
+      unlike a relative Scale transform on a mesh already built at
+      base_mesh_radius - doesn't get that factor "for free" and needs it
+      folded in explicitly; leave at 1.0 for a Scale-consuming caller).
+
+    The LogR branch's binaryScale driver reads a held constant of exactly
+    `sign * base_mesh_radius` (NOT some texture_max_value-scaled value) -
+    log10(x)+offset is already a plain displayable number with no
+    separate physical texture_max_value of its own to fold in, so baking
+    one into that branch's driver would double-count it (the exact bug
+    already found/fixed for the star's own LOGR chain - see
+    add_geo_nodes_profile's own log_scale_math_node comment).'''
+    EPS = 1e-6
+
+    linear_math = node_group.nodes.new("ShaderNodeMath")
+    linear_math.operation = 'MULTIPLY'
+    linear_math.location = location
+    linear_math.inputs[1].default_value = sign * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(linear_math.inputs[1], base_mesh_radius, binary_scale_source_obj, sign=sign)
+    node_group.links.new(raw_rsun_socket, linear_math.inputs[0])
+
+    if signed_position:
+        abs_math = node_group.nodes.new("ShaderNodeMath")
+        abs_math.operation = 'ABSOLUTE'
+        abs_math.location = (location[0], location[1] - 150)
+        node_group.links.new(raw_rsun_socket, abs_math.inputs[0])
+
+        sign_math = node_group.nodes.new("ShaderNodeMath")
+        sign_math.operation = 'SIGN'
+        sign_math.location = (location[0], location[1] - 300)
+        node_group.links.new(raw_rsun_socket, sign_math.inputs[0])
+
+        log_input_socket = abs_math.outputs[0]
+    else:
+        log_input_socket = raw_rsun_socket
+
+    log_floor_math = node_group.nodes.new("ShaderNodeMath")  # avoid log10(0)=-inf
+    log_floor_math.operation = 'MAXIMUM'
+    log_floor_math.location = (location[0] + 400, location[1] - 150)
+    log_floor_math.inputs[1].default_value = EPS
+    node_group.links.new(log_input_socket, log_floor_math.inputs[0])
+
+    log10_math = node_group.nodes.new("ShaderNodeMath")
+    log10_math.operation = 'LOGARITHM'
+    log10_math.location = (location[0] + 600, location[1] - 150)
+    log10_math.inputs[1].default_value = 10.0
+    node_group.links.new(log_floor_math.outputs[0], log10_math.inputs[0])
+
+    log_offset_math = node_group.nodes.new("ShaderNodeMath")
+    log_offset_math.operation = 'ADD'
+    log_offset_math.location = (location[0] + 800, location[1] - 150)
+    log_offset_math.inputs[1].default_value = log_radius_offset
+    node_group.links.new(log10_math.outputs[0], log_offset_math.inputs[0])
+
+    if signed_position:
+        log_signed_math = node_group.nodes.new("ShaderNodeMath")
+        log_signed_math.operation = 'MULTIPLY'
+        log_signed_math.location = (location[0] + 1000, location[1] - 150)
+        node_group.links.new(log_offset_math.outputs[0], log_signed_math.inputs[0])
+        node_group.links.new(sign_math.outputs[0], log_signed_math.inputs[1])
+        log_result_socket = log_signed_math.outputs[0]
+    else:
+        log_result_socket = log_offset_math.outputs[0]
+
+    log_scale_math = node_group.nodes.new("ShaderNodeMath")
+    log_scale_math.operation = 'MULTIPLY'
+    log_scale_math.location = (location[0] + 1200, location[1] - 150)
+    log_scale_math.inputs[1].default_value = sign * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(log_scale_math.inputs[1], base_mesh_radius, binary_scale_source_obj, sign=sign)
+    node_group.links.new(log_result_socket, log_scale_math.inputs[0])
+
+    switch_node = node_group.nodes.new("GeometryNodeIndexSwitch")
+    switch_node.data_type = 'FLOAT'
+    switch_node.index_switch_items.new()  # 2 items by default -> 3 (Item_0/1/2)
+    switch_node.location = (location[0] + 1400, location[1])
+    node_group.links.new(linear_math.outputs[0], switch_node.inputs[1])  # Item_0 = Mass (fallback to linear)
+    node_group.links.new(linear_math.outputs[0], switch_node.inputs[2])  # Item_1 = Rsun
+    node_group.links.new(log_scale_math.outputs[0], switch_node.inputs[3])  # Item_2 = LogR
+    if radial_scale_mode_source_obj is not None:
+        dr = switch_node.inputs['Index'].driver_add("default_value").driver
+        dr.type = 'SCRIPTED'
+        dr.expression = f"tulips3d_radial_coordinate_mode_index('{radial_scale_mode_source_obj.name}')"
+
+    return switch_node
+
+# ######################################################
+# Piecewise-linear position along a 3-point path (donor surface -> L1 ->
+# accretor surface), all colinear on the X-axis (Y=Z=0) in this project's
+# coordinate convention (L1 is mathematically always exactly on the line
+# connecting the two stars' centers, a symmetry of the Roche potential -
+# so this is guaranteed geometrically correct, not an approximation).
+# Ben: "the particles move in a straight line from star to star. What I
+# want is that they move in a straight, but all through the L1 point" -
+# explicitly routes the mass-transfer stream/particles through L1 as two
+# straight segments rather than one direct segment, so it's structurally
+# guaranteed rather than merely incidental.
+# ######################################################
+def add_l1_piecewise_x(node_group, rest_x_socket, endpoint1_socket, l1_x_socket, endpoint2_socket, location=(0, 0)):
+    '''rest_x_socket ranges over [-1, 1] (a REST tube's own local X, or a
+    particle's own flowed local X) - [-1, 0] maps onto the donor-to-L1
+    segment, [0, 1] onto the L1-to-accretor segment. endpoint1/l1_x/
+    endpoint2 are all already-computed Blender-units X positions (e.g.
+    add_radial_scale_switch's own output). Returns the final world-X
+    output socket.'''
+    is_left_compare = node_group.nodes.new('FunctionNodeCompare')
+    is_left_compare.data_type = 'FLOAT'
+    is_left_compare.operation = 'LESS_THAN'
+    is_left_compare.location = location
+    is_left_compare.inputs[1].default_value = 0.0
+    node_group.links.new(rest_x_socket, is_left_compare.inputs[0])
+
+    # Left half (donor -> L1): frac = rest_x + 1 (remaps [-1,0] -> [0,1])
+    frac_left = node_group.nodes.new('ShaderNodeMath')
+    frac_left.operation = 'ADD'
+    frac_left.location = (location[0], location[1] - 150)
+    frac_left.inputs[1].default_value = 1.0
+    node_group.links.new(rest_x_socket, frac_left.inputs[0])
+
+    diff_left = node_group.nodes.new('ShaderNodeMath')
+    diff_left.operation = 'SUBTRACT'
+    diff_left.location = (location[0] + 200, location[1] - 150)
+    node_group.links.new(l1_x_socket, diff_left.inputs[0])
+    node_group.links.new(endpoint1_socket, diff_left.inputs[1])
+
+    world_x_left = node_group.nodes.new('ShaderNodeMath')
+    world_x_left.operation = 'MULTIPLY_ADD'
+    world_x_left.location = (location[0] + 400, location[1] - 150)
+    node_group.links.new(frac_left.outputs[0], world_x_left.inputs[0])
+    node_group.links.new(diff_left.outputs[0], world_x_left.inputs[1])
+    node_group.links.new(endpoint1_socket, world_x_left.inputs[2])
+
+    # Right half (L1 -> accretor): frac = rest_x (already [0,1])
+    diff_right = node_group.nodes.new('ShaderNodeMath')
+    diff_right.operation = 'SUBTRACT'
+    diff_right.location = (location[0] + 200, location[1] - 300)
+    node_group.links.new(endpoint2_socket, diff_right.inputs[0])
+    node_group.links.new(l1_x_socket, diff_right.inputs[1])
+
+    world_x_right = node_group.nodes.new('ShaderNodeMath')
+    world_x_right.operation = 'MULTIPLY_ADD'
+    world_x_right.location = (location[0] + 400, location[1] - 300)
+    node_group.links.new(rest_x_socket, world_x_right.inputs[0])
+    node_group.links.new(diff_right.outputs[0], world_x_right.inputs[1])
+    node_group.links.new(l1_x_socket, world_x_right.inputs[2])
+
+    switch_node = node_group.nodes.new('GeometryNodeSwitch')
+    switch_node.input_type = 'FLOAT'
+    switch_node.location = (location[0] + 600, location[1] - 150)
+    node_group.links.new(is_left_compare.outputs[0], switch_node.inputs['Switch'])
+    node_group.links.new(world_x_left.outputs[0], switch_node.inputs['True'])
+    node_group.links.new(world_x_right.outputs[0], switch_node.inputs['False'])
+
+    return switch_node.outputs[0]
 
 # ######################################################
 # Driver helper: lets one shared property (rochelobeTransparency, on the
@@ -197,8 +474,9 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
                     shape_texture_path=None, shape_texture_max_value=None,\
                     shape_n_theta=24, shape_n_phi=24, shape_n_tube_sides=8,\
                     alt_radius_texture_path=None, alt_radius_texture_max_value=None,\
-                    radial_scale_mode_source_obj=None,\
-                    profile_color_texture_path=None, profile_color_attr_name="ProfileColorAttribute"\
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0,\
+                    profile_color_texture_path=None, profile_color_attr_name="ProfileColorAttribute",\
+                    drive_object_location=False\
                     ):
     ''' Creates geometry nodes to scale the star and to save the Teff and the star radius
     as attributes to use in the shader nodes.
@@ -219,6 +497,66 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     (along X), animating the object's offset from the origin alongside its radius.
     distance_sign flips which side of the center of mass the object sits on
     (e.g. -1.0 for star 1, +1.0 for star 2).
+
+    drive_object_location (Ben: "When I put a Physics Force Field on
+    star2, the forcefield is located at the origin of the scene and not
+    on star2. Can you make the code such that if I add a force field to
+    star2 (or star1 for that matter) it is centered on the star?") -
+    Blender physics (force fields, particle emission, Curve Guide, etc.)
+    all read an object's own REAL transform (object.location/matrix_world),
+    never a Geometry Nodes modifier's evaluated output - the same
+    underlying limitation documented at length in
+    add_donor_accretor_line_drivers's own docstring, just hitting a
+    different feature this time. star1_star_sph/star2_star_sph's own
+    object.location has always stayed at (0,0,0) (inherited from the
+    "Binary" empty's own world-origin position) while their ACTUAL
+    on-screen position was entirely computed inside this function's own
+    Transform node - exactly the gap Ben hit.
+
+    When True (only meaningful together with distance_texture_path - a
+    plain single-star pie has no orbital offset to speak of), the star's
+    real X offset is instead computed via tulips3d_star_center_x, a
+    SCRIPTED driver (same "stash baked-data as custom ID-properties,
+    driver just calls a short registered function" technique
+    add_donor_accretor_line_drivers uses, for the exact same
+    driver-expression-length reason) placed directly on obj.location's
+    own X component - so `object.location` now genuinely tracks the
+    star's real per-frame position, and any physics anchored to this
+    object (a Force Field's own origin, particle emission points, etc.)
+    is correctly centered on it.
+
+    GN's own Translation is simply left at its default (0,0,0) in this
+    mode - `object.location` alone now carries the star's full offset,
+    and the img_dist texture-sampling chain (combine_dist_text_node etc.)
+    is still built (StarRadiusAttribute/other consumers below still need
+    it) but is no longer connected to the Transform node's Translation
+    input at all.
+
+    An EARLIER version instead kept GN doing the "real" translation and
+    had it SUBTRACT the object's own (driven) location, read back via a
+    GeometryNodeSelfObject -> GeometryNodeObjectInfo(Transform
+    Space='ORIGINAL') -> Vector Math SUBTRACT chain - a "self-correcting"
+    design meant to tolerate any small mismatch between the driver's own
+    Python-side texture sampling and the node graph's. Ben: "The star
+    mesh location is completely out of sync with all the other objects
+    (like rochelobe and M1/M2 markers)" - the stars rendered far away
+    from their own Roche lobes/labels in a REAL interactive Blender
+    session (screenshot evidence), even though isolated headless test
+    scripts (a single background evaluated_depsgraph_get() +
+    depsgraph.update() call) never reproduced it. A GN modifier reading
+    its OWN object's transform via Self Object, while that same
+    transform is ALSO being driven, is a self-referencing setup whose
+    evaluation order isn't guaranteed the same way in a live interactive
+    depsgraph as in a one-shot background evaluation - plausibly a stale/
+    zero Location reading there, which would make GN apply the FULL
+    translation on top of object.location ALSO already carrying it (a
+    genuine double-count, matching "way further out than expected"
+    exactly). Removed rather than chased further - the underlying Python
+    driver value was already independently verified (headless, across
+    the full timeIndex range and several binaryScale values) to match
+    GN's own prior computation almost exactly, so the self-correction
+    safety net wasn't actually needed; simpler and more robust to just
+    not compute the translation twice in the first place.
 
     base_mesh_radius must be the radius (in Blender units) the object's base mesh
     was actually built at (e.g. BLENDER_STAR_SCALE). This matters because the
@@ -251,23 +589,35 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     same reasoning as the distance/Translation case above. shape_ribbon_height
     is the ribbon's Z half-height as a fraction of base_mesh_radius.
 
-    alt_radius_texture_path/alt_radius_texture_max_value (single-star pies
-    only, not the binary - Ben: "make this toggle functionality only
-    available for the star pies for now and leave the binary visualisation
-    untouched"): an alternate whole-object-size texture (the "Rmax" -
-    mass-coordinate - scalar, as opposed to radius_texture_path's own
-    "Rmax_Rsun" physical radius) - "that is a typical way to look at stars
-    and how they evolve over time." When given, builds a SECOND, parallel
-    Image-node -> Separate XYZ -> (multiply by ITS OWN max_value) chain
-    alongside the primary one, then a GeometryNodeSwitch (driven by
-    radial_scale_mode_source_obj.useRsunRadialCoordinate, a plain bool -
-    True picks the primary/Rsun chain, False picks this alt/Mass chain)
-    selects which one actually reaches the Transform node's Scale socket -
-    each chain keeps its OWN correctly-matched max_value multiply constant,
-    so switching textures also switches to the right physical scale factor
-    for whichever one is active. Ignored (no switch built at all) when not
-    given, e.g. for the binary's own star_sph/rochelobe_sph calls - those
-    keep exactly their original single-texture behavior.
+    alt_radius_texture_path/alt_radius_texture_max_value: an alternate
+    whole-object-size texture (the "Rmax" - mass-coordinate - scalar, as
+    opposed to radius_texture_path's own "Rmax_Rsun" physical radius) -
+    "that is a typical way to look at stars and how they evolve over
+    time." When given, builds a SECOND, parallel Image-node -> Separate
+    XYZ -> (multiply by ITS OWN max_value) chain alongside the primary
+    one. A THIRD chain is always built alongside these two - log10 of the
+    same physical Rsun value (from the primary/Rsun chain, reconstructed
+    BEFORE that chain's own scale_radius multiply, so the log is of the
+    true physical radius, not of an already-Blender-unit-scaled number)
+    plus log_radius_offset, so it stays a usable positive Transform-Scale
+    value even for a very small star (Ben: "add a third option... namely
+    log(R)... so the true radius can be visualized over the huge spatial
+    scales of the star during evolution" - a compact main-sequence star
+    and a giant on the AGB can differ by 2-3 orders of magnitude in Rsun,
+    which log10 compresses to a difference of only 2-3). All three chains
+    keep their own correctly-matched scale constant, and a
+    GeometryNodeIndexSwitch (Index 0=Mass/1=Rsun/2=LogR, driven by a
+    SCRIPTED driver calling tulips3d_radial_coordinate_mode_index - the
+    standard technique for driving a node from an EnumProperty, which
+    drivers can't read as a plain numeric expression - reading
+    radial_scale_mode_source_obj.radialCoordinateMode) picks which one
+    actually reaches the Transform node's Scale socket. Originally single-
+    star-pies-only ("leave the binary visualisation untouched") - Ben
+    later asked for this "to work for both the pies as well as the binary
+    visualisations", so every caller (pie, outer_sph, AND the binary's own
+    star_sph/rochelobe_sph) now passes these. Ignored (no switch built at
+    all, falls back to the single primary texture) only when
+    alt_radius_texture_path itself is not given.
 
     profile_color_texture_path (single-star "pie" objects only, via
     create_material_profile's replacement - see its own docstring): the
@@ -389,14 +739,18 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         if binary_scale_source_obj is not None:
             add_binary_scale_driver(scale_radius_math_node.inputs[1], texture_max_value, binary_scale_source_obj)
 
-        # Mass<->Rsun whole-object-size toggle (single-star pies only - see
-        # docstring): a second, parallel chain sampling the alternate
-        # ("Mass"/"Rmax") texture, each chain keeping its own correctly-
-        # matched max_value constant, switched by a GeometryNodeSwitch
-        # rather than mutating one shared Image node's .image datablock -
-        # driver-based, so both the "pie" and "outer_sph" objects (each
-        # built by a separate call to this function) stay in sync from one
-        # shared property with no Python update-callback needed.
+        # Mass<->Rsun<->log10(Rsun) whole-object-size mode (see docstring):
+        # a second, parallel chain sampling the alternate ("Mass"/"Rmax")
+        # texture, PLUS a third chain computing log10 of the primary
+        # chain's own raw physical Rsun value (reconstructed here BEFORE
+        # scale_radius/binaryScale are folded in, then log10'd, offset,
+        # and THEN scale_radius/binaryScale applied - same convention as
+        # the other two chains) - a GeometryNodeIndexSwitch (not the
+        # original 2-way GeometryNodeSwitch, now 3 options) picks which of
+        # the three actually reaches the Transform node's Scale socket.
+        # Driver-based (not a Python update callback) so every object
+        # built by a separate call to this function stays in sync from
+        # one shared property.
         radius_scale_output = scale_radius_math_node
         if alt_radius_texture_path:
             alt_radius_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
@@ -415,19 +769,65 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
             if binary_scale_source_obj is not None:
                 add_binary_scale_driver(alt_scale_radius_math_node.inputs[1], alt_radius_texture_max_value, binary_scale_source_obj)
 
-            radius_switch_node = node_group.nodes.new("GeometryNodeSwitch")
-            radius_switch_node.input_type = 'FLOAT'
-            radius_switch_node.location = (50, -300)
-            # False -> Mass (alt) chain, True -> Rsun (primary) chain -
-            # matches Object.useRsunRadialCoordinate's own True=Rsun sense.
+            # log10(Rsun) chain - reuses the PRIMARY chain's own sampled
+            # (still-normalized-[0,1]) value, reconstructing the raw
+            # physical Rsun number independently of scale_radius (a
+            # separate multiply, not shared with scale_radius_math_node,
+            # since that one already has scale_radius baked into its own
+            # constant/driver).
+            log_raw_radius_math_node = node_group.nodes.new("ShaderNodeMath")
+            log_raw_radius_math_node.location = (-200, -50)
+            log_raw_radius_math_node.operation = "MULTIPLY"
+            log_raw_radius_math_node.inputs[1].default_value = texture_max_value
+
+            log10_math_node = node_group.nodes.new("ShaderNodeMath")
+            log10_math_node.location = (0, -50)
+            log10_math_node.operation = "LOGARITHM"
+            log10_math_node.inputs[1].default_value = 10.0
+
+            log_offset_math_node = node_group.nodes.new("ShaderNodeMath")
+            log_offset_math_node.location = (200, -50)
+            log_offset_math_node.operation = "ADD"
+            log_offset_math_node.inputs[1].default_value = log_radius_offset
+
+            log_scale_math_node = node_group.nodes.new("ShaderNodeMath")
+            log_scale_math_node.location = (400, -50)
+            log_scale_math_node.operation = "MULTIPLY"
+            log_scale_math_node.inputs[1].default_value = scale_radius
+            if binary_scale_source_obj is not None:
+                # 1.0 (not scale_radius) - unlike the other two chains,
+                # this constant has no separate physical texture_max_value
+                # of its own to fold in (log10(R)+offset already IS the
+                # displayable number), so the driver should end up as
+                # exactly "live binaryScale", not
+                # "scale_radius-snapshotted-at-build-time * live
+                # binaryScale" (which double-counts binaryScale - a real
+                # bug found via headless testing: it collapsed LOGR mode's
+                # displayed size to ~0, since scale_radius IS binaryScale's
+                # own value at build time here).
+                add_binary_scale_driver(log_scale_math_node.inputs[1], 1.0, binary_scale_source_obj)
+
+            radius_switch_node = node_group.nodes.new("GeometryNodeIndexSwitch")
+            radius_switch_node.data_type = 'FLOAT'
+            radius_switch_node.index_switch_items.new()  # 2 items by default -> 3 (Item_0/1/2)
+            radius_switch_node.location = (600, -300)
+            # Item_0 = Mass, Item_1 = Rsun, Item_2 = LogR - matches
+            # tulips3d_radial_coordinate_mode_index's own MASS/RSUN/LOGR
+            # -> 0/1/2 mapping. A plain linear driver expression can't
+            # read an EnumProperty, so this is a SCRIPTED driver calling
+            # that registered function (same technique
+            # add_orbital_rotation_driver uses for its own enum-like
+            # lookup need).
             if radial_scale_mode_source_obj is not None:
-                dr = radius_switch_node.inputs['Switch'].driver_add("default_value").driver
-                var = dr.variables.new()
-                var.name = "mode"
-                var.targets[0].id_type = 'OBJECT'
-                var.targets[0].id = radial_scale_mode_source_obj
-                var.targets[0].data_path = "useRsunRadialCoordinate"
-                dr.expression = "mode"
+                dr = radius_switch_node.inputs['Index'].driver_add("default_value").driver
+                dr.type = 'SCRIPTED'
+                # Object name hardcoded into the expression string itself
+                # (not a driver variable) - same technique
+                # add_orbital_rotation_driver uses, since driver variables
+                # can only ever resolve to a FLOAT, never a string, and
+                # the object's name is what tulips3d_radial_coordinate_mode_index
+                # needs to look itself up via bpy.data.objects.get(...).
+                dr.expression = f"tulips3d_radial_coordinate_mode_index('{radial_scale_mode_source_obj.name}')"
             radius_scale_output = radius_switch_node
 
         combine_radius_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
@@ -459,18 +859,30 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         # because Scale multiplies the pre-existing mesh size, but Translation is
         # an absolute offset with no such built-in factor - without it here, the
         # two ended up on different Rsun-per-Blender-unit scales (see docstring).
-        scale_dist_math_node = node_group.nodes.new("ShaderNodeMath")
-        scale_dist_math_node.location = (-200, -700)
-        scale_dist_math_node.operation = "MULTIPLY"
-        scale_dist_math_node.inputs[1].default_value = \
-            distance_texture_max_value * scale_radius * distance_sign * base_mesh_radius
+        #
+        # Also now runs through the SAME Mass/Rsun/LogR radial_scale_mode
+        # switch as the star's own radius (Ben: "of course the spatial
+        # scale of all elements in the binary system should scale with
+        # the set Radial Scale") - without this, a star's own radius
+        # could shrink under LogR while its distance from the CM stayed
+        # at the full linear scale, visually decoupling size from
+        # separation. MASS has no meaning for a position (falls back to
+        # RSUN - see add_radial_scale_switch's own docstring).
+        raw_dist_rsun_math = node_group.nodes.new("ShaderNodeMath")
+        raw_dist_rsun_math.location = (-200, -700)
+        raw_dist_rsun_math.operation = "MULTIPLY"
+        raw_dist_rsun_math.inputs[1].default_value = distance_texture_max_value
 
-        if binary_scale_source_obj is not None:
-            add_binary_scale_driver(scale_dist_math_node.inputs[1], distance_texture_max_value * base_mesh_radius, \
-                                     binary_scale_source_obj, sign=distance_sign)
+        scale_dist_math_node = add_radial_scale_switch(
+            node_group, raw_dist_rsun_math.outputs[0],
+            binary_scale_source_obj=binary_scale_source_obj,
+            radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+            sign=distance_sign, base_mesh_radius=base_mesh_radius, signed_position=False,
+            log_radius_offset=log_radius_offset, location=(0, -700),
+        )
 
         combine_dist_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
-        combine_dist_text_node.location = (0, -700)
+        combine_dist_text_node.location = (0, -900)
 
     # Teff texture and image node
     Teff_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
@@ -610,16 +1022,28 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         shape_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
         shape_sep_color.location = (400, -1000)
 
-        shape_scale_math = node_group.nodes.new('ShaderNodeMath')
-        shape_scale_math.operation = 'MULTIPLY'
-        shape_scale_math.location = (600, -1000)
-        # Set Position is an absolute operation (like Translation, unlike
-        # Scale) - it doesn't get base_mesh_radius "for free", fold it in
-        # explicitly (see docstring).
-        shape_scale_math.inputs[1].default_value = shape_texture_max_value * scale_radius * base_mesh_radius
+        # Reconstruct the raw physical Rsun radius (this vertex's own
+        # distance from the star along RochelobeRestDir), then run it
+        # through the shared Mass/Rsun/LogR switch - Ben: "the radial
+        # scale you can set for the radius of the star, in the binary vis
+        # it only applies to the star's radii, not to the other objects
+        # (rochelobes, potentials, etc). Of course the spatial scale of
+        # all elements in the binary system should scale with the set
+        # Radial Scale." MASS has no meaning here (falls back to RSUN,
+        # same as every other non-stellar-interior quantity - see
+        # add_radial_scale_switch's own docstring).
+        shape_raw_rsun_math = node_group.nodes.new('ShaderNodeMath')
+        shape_raw_rsun_math.operation = 'MULTIPLY'
+        shape_raw_rsun_math.location = (600, -1000)
+        shape_raw_rsun_math.inputs[1].default_value = shape_texture_max_value
 
-        if binary_scale_source_obj is not None:
-            add_binary_scale_driver(shape_scale_math.inputs[1], shape_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+        shape_scale_math = add_radial_scale_switch(
+            node_group, shape_raw_rsun_math.outputs[0],
+            binary_scale_source_obj=binary_scale_source_obj,
+            radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+            sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+            log_radius_offset=log_radius_offset, location=(800, -1000),
+        )
 
         shape_radial_scale = node_group.nodes.new('ShaderNodeVectorMath')
         shape_radial_scale.operation = 'SCALE'
@@ -792,8 +1216,22 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
             links.new(alt_image_node.outputs[0], alt_radius_texture_node.inputs[0])
             links.new(alt_radius_texture_node.outputs[0], alt_sep_radius_text_node.inputs[0])
             links.new(alt_sep_radius_text_node.outputs[0], alt_scale_radius_math_node.inputs[0])
-            links.new(scale_radius_math_node.outputs[0], radius_switch_node.inputs['True'])
-            links.new(alt_scale_radius_math_node.outputs[0], radius_switch_node.inputs['False'])
+
+            # log10(Rsun) chain: reuses the PRIMARY chain's own sampled,
+            # still-normalized value (sep_radius_text_node's output),
+            # independently reconstructed to raw physical Rsun here.
+            links.new(sep_radius_text_node.outputs[0], log_raw_radius_math_node.inputs[0])
+            links.new(log_raw_radius_math_node.outputs[0], log10_math_node.inputs[0])
+            links.new(log10_math_node.outputs[0], log_offset_math_node.inputs[0])
+            links.new(log_offset_math_node.outputs[0], log_scale_math_node.inputs[0])
+
+            # IndexSwitch inputs, by position: [0]=Index, [1]=Item_0,
+            # [2]=Item_1, [3]=Item_2 - matches
+            # tulips3d_radial_coordinate_mode_index's MASS/RSUN/LOGR ->
+            # 0/1/2 mapping (Item_0=Mass, Item_1=Rsun, Item_2=LogR).
+            links.new(alt_scale_radius_math_node.outputs[0], radius_switch_node.inputs[1])
+            links.new(scale_radius_math_node.outputs[0], radius_switch_node.inputs[2])
+            links.new(log_scale_math_node.outputs[0], radius_switch_node.inputs[3])
 
         link_scaleR_combX = links.new(radius_scale_output.outputs[0], combine_radius_text_node.inputs[0])
         link_scaleR_combY = links.new(radius_scale_output.outputs[0], combine_radius_text_node.inputs[1])
@@ -819,7 +1257,7 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         links.new(shape_image_input.outputs[0], shape_tex_node.inputs['Image'])
         links.new(shape_uv.outputs[0], shape_tex_node.inputs['Vector'])
         links.new(shape_tex_node.outputs['Color'], shape_sep_color.inputs[0])
-        links.new(shape_sep_color.outputs['Red'], shape_scale_math.inputs[0])
+        links.new(shape_sep_color.outputs['Red'], shape_raw_rsun_math.inputs[0])
         links.new(shape_restdir_attr.outputs[0], shape_radial_scale.inputs[0])
         links.new(shape_scale_math.outputs[0], shape_radial_scale.inputs[3])
 
@@ -874,9 +1312,51 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         link_scale_distText = links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
         link_image_distText = links.new(image_node_dist.outputs[0], dist_texture_node.inputs[0])
         link_distText_sepXYZ = links.new(dist_texture_node.outputs[0], sep_dist_text_node.inputs[0])
-        link_sepXYZ_scaleDist = links.new(sep_dist_text_node.outputs[0], scale_dist_math_node.inputs[0])
+        link_sepXYZ_scaleDist = links.new(sep_dist_text_node.outputs[0], raw_dist_rsun_math.inputs[0])
         link_scaleDist_combX = links.new(scale_dist_math_node.outputs[0], combine_dist_text_node.inputs[0])
-        link_combDist_transTranslation = links.new(combine_dist_text_node.outputs[0], scale_transform_node.inputs["Translation"])
+
+        if drive_object_location:
+            # Ben: "if I add a force field to star2 (or star1 for that
+            # matter) it is centered on the star" - see this function's
+            # own docstring (drive_object_location) for the full
+            # explanation. obj.location's own X gets a SCRIPTED driver
+            # (add_star_center_location_driver, called below once obj is
+            # fully set up) computing this same star's real X offset -
+            # so GN's own Translation is simply left at its default
+            # (0,0,0) (combine_dist_text_node is intentionally NOT
+            # connected to scale_transform_node's Translation input here)
+            # and object.location alone carries the star's full offset.
+            #
+            # An EARLIER version of this instead kept GN doing the full
+            # translation and had it SUBTRACT the object's own (driven)
+            # location via a GeometryNodeSelfObject -> GeometryNodeObjectInfo
+            # (Transform Space='ORIGINAL') -> Vector Math SUBTRACT chain,
+            # intended as a "self-correcting" safety net. Ben: "The star
+            # mesh location is completely out of sync with all the other
+            # objects" - the star spheres rendered far away from their
+            # own Roche lobes/M1/M2 labels in a REAL interactive Blender
+            # session, even though isolated headless scripts (background
+            # depsgraph.update() calls) couldn't reproduce it. A geometry
+            # nodes modifier reading its OWN object's transform via Self
+            # Object, WHILE that same transform is ALSO being driven, is
+            # a self-referencing setup whose evaluation order isn't
+            # guaranteed the same way in a live interactive depsgraph as
+            # in a single background evaluated_depsgraph_get() call - a
+            # plausible mechanism for a stale/zero Location reading
+            # there, which would make GN apply the FULL translation on
+            # top of object.location ALSO already carrying it (a genuine
+            # double-count, matching "way further out than expected"
+            # exactly). Removed rather than chased further: the
+            # underlying Python driver value was already independently
+            # verified to match GN's own computation almost exactly
+            # (testing/scripts/check_star_force_field_location.py, across
+            # the full timeIndex range and several binaryScale values),
+            # so the self-correction safety net wasn't actually needed -
+            # simpler and more robust to just not do the translation
+            # twice in the first place.
+            pass
+        else:
+            link_combDist_transTranslation = links.new(combine_dist_text_node.outputs[0], scale_transform_node.inputs["Translation"])
 
 
     # SAVING THE STAR RADIUS AS ATTRIBUTE
@@ -935,6 +1415,81 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         profile_radius_frac.operation = 'DIVIDE'
         profile_radius_frac.location = (200, -750)
 
+        # Row-flip (1 - radius_frac), same pattern as shape_theta_flip
+        # elsewhere in this file: the baked chem_abun texture's row 0 is
+        # the star's CENTER (r_index=0 there is r=0, per
+        # mesa_data_interp.py's own construction), but Blender's own
+        # image-loading row order puts V=0 at the LAST row of the source
+        # array, not the first - so without this flip, radius_frac=0
+        # (this vertex AT the center) actually samples the texture's
+        # SURFACE row instead, and vice versa. Ben caught this by physical
+        # reasoning after the U/V axis swap alone: "while you have
+        # hydrogen burning in the core, the core Helium should increase.
+        # Not the Helium at the outside" - i.e. the newly-fused helium was
+        # showing up at the wrong (outer) end instead of growing at the
+        # center where core H-burning actually produces it.
+        profile_radius_flip = node_group.nodes.new('ShaderNodeMath')
+        profile_radius_flip.operation = 'SUBTRACT'
+        profile_radius_flip.inputs[0].default_value = 1.0
+        profile_radius_flip.location = (400, -750)
+
+        # Chem (2D: radius x theta-as-cumulative-species-fraction) vs
+        # every OTHER profile (plain 1D-radius-only, baked as a single
+        # WIDE row - see get_profile_texture_path's own else branch) need
+        # OPPOSITE UV wiring, and this has to react LIVE to whichever
+        # profile is currently selected (Object.mesaProfileEnum) since
+        # update_profile()'s own callback only swaps which image is
+        # loaded - it never rebuilds this node graph. Two FLOAT
+        # GeometryNodeSwitch nodes pick between the chem-correct wiring
+        # (U=theta, V=1-radius) and the pre-existing, already-correct-
+        # for-1D-profiles wiring (U=radius, V=theta - V doesn't actually
+        # matter there, since a height=1 image samples the same single
+        # row regardless of V).
+        #
+        # NOTE: this was originally a SCRIPTED driver (calling a since-
+        # removed tulips3d_is_chem_profile helper) on each switch's
+        # 'Switch' input, since a plain linear driver can't read an
+        # EnumProperty's string value. That drove the CHEM case back to
+        # being wrong again (Ben: "now the
+        # chem is wrong AGAIN and the other ones are good") even though a
+        # headless test with an explicit update_tag()+depsgraph.update()
+        # after switching profiles showed 97.8% - because the driver has
+        # ZERO input variables (it reads obj.mesaProfileEnum via an opaque
+        # Python global lookup, not an RNA driver variable), Blender's
+        # depsgraph has no dependency edge telling it this driver needs
+        # re-evaluating when mesaProfileEnum changes, and neither
+        # update_profile() nor update_geo_nodes_profile_color() called
+        # update_tag()/forced a depsgraph update - so in real interactive
+        # use the switch just kept whatever value it last happened to
+        # evaluate to (effectively frozen at build time), while my test's
+        # manual update_tag()/depsgraph.update() masked the bug. Fixed by
+        # dropping the driver entirely and instead setting these switches'
+        # default_value directly and imperatively, both here (using
+        # whichever profile is actually selected at build time) and again
+        # in update_geo_nodes_profile_color every time the dropdown
+        # changes - deterministic, no dependency on Blender's driver
+        # re-evaluation timing at all. Explicit names so
+        # update_geo_nodes_profile_color can find them later.
+        profile_u_switch = node_group.nodes.new('GeometryNodeSwitch')
+        profile_u_switch.input_type = 'FLOAT'
+        profile_u_switch.location = (600, -700)
+        profile_u_switch.name = "Profile U Chem Switch"
+        profile_v_switch = node_group.nodes.new('GeometryNodeSwitch')
+        profile_v_switch.input_type = 'FLOAT'
+        profile_v_switch.location = (600, -850)
+        profile_v_switch.name = "Profile V Chem Switch"
+        # Hardcoded False (non-chem), not a call to tulips3d_is_chem_profile:
+        # at THIS point obj is still mid-construction (not yet parented/
+        # tagged with pie_type, maybe not yet selected), and reading
+        # obj.mesaProfileEnum requires evaluating get_prof_enum's dynamic
+        # items via context.selected_objects - fragile/context-dependent
+        # here for no benefit, since "mass" (non-chem) is always the
+        # dropdown's real default anyway ("chem" is appended last in
+        # get_prof_enum, never index 0) and update_geo_nodes_profile_color
+        # sets the real value the moment the user actually picks a profile.
+        for switch_node in (profile_u_switch, profile_v_switch):
+            switch_node.inputs['Switch'].default_value = False
+
         profile_uv = node_group.nodes.new('ShaderNodeCombineXYZ')
         profile_uv.location = (800, -800)
 
@@ -984,8 +1539,31 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
         links.new(length_node.outputs[i], profile_radius_frac.inputs[0])
         links.new(stat_node.outputs[4], profile_radius_frac.inputs[1])
 
-        links.new(profile_radius_frac.outputs[0], profile_uv.inputs[0])
-        links.new(profile_theta_frac.outputs[0], profile_uv.inputs[1])
+        # U (X) = theta, V (Y) = radius - matches how DataPrepTulips3D
+        # actually bakes chem_abun_id/its colored texture: rows (axis 0)
+        # = radius, columns (axis 1) = theta (see mesa_data_interp.py's
+        # own "chem_abun_id[time, radius, theta]" comment, and
+        # output_formats.py's set_color_map_chem_abun looping
+        # colored_array[r, th, :] with no transpose anywhere in between).
+        # This was backwards before (radius on U, theta on V) - a real
+        # bug, found by cross-referencing the bake-side array shape
+        # against this wiring, verified against the correctly-handled
+        # Roche-lobe shape texture's own U=column/V=row convention
+        # elsewhere in this same function.
+        links.new(profile_radius_frac.outputs[0], profile_radius_flip.inputs[1])
+
+        # U: chem -> theta, other profiles -> radius (their own original,
+        # already-correct wiring). V: chem -> 1-radius (the flip), other
+        # profiles -> theta (irrelevant there, height=1, kept only so the
+        # non-chem "True"/"False" pair mirrors the SAME two source values
+        # as the U switch rather than introducing a third unused input).
+        links.new(profile_theta_frac.outputs[0], profile_u_switch.inputs['True'])
+        links.new(profile_radius_frac.outputs[0], profile_u_switch.inputs['False'])
+        links.new(profile_radius_flip.outputs[0], profile_v_switch.inputs['True'])
+        links.new(profile_theta_frac.outputs[0], profile_v_switch.inputs['False'])
+
+        links.new(profile_u_switch.outputs[0], profile_uv.inputs[0])
+        links.new(profile_v_switch.outputs[0], profile_uv.inputs[1])
 
         links.new(profile_image_input.outputs[0], profile_tex_node.inputs['Image'])
         links.new(profile_uv.outputs[0], profile_tex_node.inputs['Vector'])
@@ -1002,6 +1580,106 @@ def add_geo_nodes_profile(obj, radius_texture_path, texture_max_value, teff_text
     link_stat_store = links.new(stat_node.outputs[4], store_node.inputs[3])
     link_Teff_storeTeff = links.new(Teff_texture_node.outputs[0], store_Teff_node.inputs[3])
 
+    if drive_object_location and img_dist is not None:
+        add_star_center_location_driver(
+            obj, distance_texture_path, distance_texture_max_value,
+            distance_sign=distance_sign, nr_of_files=nr_of_files,
+            binary_scale_source_obj=binary_scale_source_obj, base_mesh_radius=base_mesh_radius)
+
+# ######################################################
+# A binary star's own real per-frame X offset from the CM, mirroring
+# add_geo_nodes_profile's own GN Translation chain (RSUN mode) - see that
+# function's drive_object_location parameter for the full motivation
+# (Ben: "When I put a Physics Force Field on star2, the forcefield is
+# located at the origin of the scene and not on star2... make it so it
+# is centered on the star").
+# ######################################################
+def add_star_center_location_driver(obj, distance_texture_path, distance_texture_max_value, \
+                    distance_sign=1.0, nr_of_files=498, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+    '''Adds a SCRIPTED driver to obj.location's own X component, computing
+    this star's real per-frame orbital offset - see
+    add_geo_nodes_profile's own drive_object_location docstring for the
+    full "Blender physics reads object.location, not a Geometry Nodes
+    modifier's evaluated output" motivation - the same underlying gap
+    add_donor_accretor_line_drivers's own docstring documents at length
+    for Curve Guide, just hitting a different Blender feature (Force
+    Fields) this time.
+
+    RSUN-only (no Mass/LogR add_radial_scale_switch equivalent here, same
+    disclosed simplification add_donor_accretor_line_drivers already
+    uses) - binaries lock radialCoordinateMode to RSUN anyway (see
+    tulips3d-radial-scale-system-wide memory), and even if that lock is
+    ever lifted, this driver's own approximation is self-correcting (see
+    add_geo_nodes_profile's own docstring for the Self-Object-subtraction
+    mechanism) - a temporary Mass/LogR mismatch would just show up as a
+    harmless GN-side correction on the star's RENDERED position, not a
+    visible bug; only where the physics/force-field origin sits would be
+    briefly approximate until this is updated too.
+
+    Y/Z of obj.location are left undriven (no driver added) - this
+    project's binary coordinate convention always keeps the donor-
+    accretor axis exactly on X, and unlike the donor-accretor line's own
+    Bezier points (which needed every component locked to avoid
+    half-driven Edit Mode weirdness - see that function's own docstring),
+    a plain Object's location is not something a user is expected to
+    hand-edit here, so leaving Y/Z at their default (0.0) undriven is
+    fine - matches the original GN CombineXYZ node's own behavior too
+    (only X was ever linked there either).
+
+    Stashes everything tulips3d_star_center_x needs as custom
+    ID-properties on obj itself (image name, max value, sign,
+    base_mesh_radius, nr_of_files, which object carries binaryScale/
+    timeIndex) - same "keep the driver expression short" technique
+    add_donor_accretor_line_drivers uses (a SCRIPTED driver's own
+    `.expression` field has a real, fairly small maximum length - see
+    that function's own docstring for the real bug this caused the first
+    time it was tried with more/longer literal arguments).'''
+    img = load_texture(distance_texture_path)
+
+    obj["star_center_dist_image"] = img.name
+    obj["star_center_dist_max"] = distance_texture_max_value
+    obj["star_center_dist_sign"] = distance_sign
+    obj["star_center_base_mesh_radius"] = base_mesh_radius
+    obj["star_center_nr_of_files"] = nr_of_files
+    obj["star_center_binary_scale_obj"] = binary_scale_source_obj.name if binary_scale_source_obj is not None else ""
+
+    dr = obj.driver_add("location", 0).driver  # index 0 = X component
+    dr.type = 'SCRIPTED'
+    dr.expression = f"tulips3d_star_center_x('{obj.name}')"
+
+
+def tulips3d_star_center_x(star_obj_name):
+    '''Registered in bpy.app.driver_namespace (see register()/unregister()).
+    Computes a binary star's own real per-frame X offset from the CM -
+    see add_star_center_location_driver's own docstring for the full
+    explanation (why RSUN-only, why any small mismatch with the GN side
+    is harmless/self-correcting).'''
+    star_obj = bpy.data.objects.get(star_obj_name)
+    if star_obj is None:
+        return 0.0
+    try:
+        image_name = star_obj["star_center_dist_image"]
+        max_value = star_obj["star_center_dist_max"]
+        sign = star_obj["star_center_dist_sign"]
+        base_mesh_radius = star_obj["star_center_base_mesh_radius"]
+        nr_of_files = star_obj["star_center_nr_of_files"]
+        binary_scale_obj_name = star_obj["star_center_binary_scale_obj"]
+    except KeyError:
+        return 0.0
+
+    # timeIndex/binaryScale both live on the SAME shared "Binary" empty
+    # in this addon's own convention.
+    scale_obj = bpy.data.objects.get(binary_scale_obj_name)
+    if scale_obj is None or not hasattr(scale_obj, 'timeIndex'):
+        return 0.0
+    binary_scale = scale_obj.binaryScale if hasattr(scale_obj, 'binaryScale') else 1.0
+
+    u = (scale_obj.timeIndex + 0.5) / nr_of_files
+    raw = _read_wide_texture_value(image_name, u) * max_value
+
+    return sign * raw * binary_scale * base_mesh_radius
+
 # ######################################################
 # Full 3D Roche-lobe "droplet" surface (transparent), positioned AT the
 # star itself - not a curve/ribbon, so you can see the actual star surface
@@ -1011,7 +1689,8 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
                     shape_n_theta, shape_n_phi, \
                     distance_texture_path=None, distance_texture_max_value=None, distance_sign=1.0, \
                     nr_of_files=498, scale_radius=1, x_sign=1.0, \
-                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
     '''Deforms tulips3dGeometrySimple.make_roche_lobe_mesh's full (theta x phi)
     droplet grid using the same baked rochelobe_1/rochelobe_2 shape texture
     sequence add_geo_nodes_profile's shape mode uses for the flat curve/tube
@@ -1229,13 +1908,23 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
     sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
     sep_color.location = (700, -100)
 
-    radius_scale_math = node_group.nodes.new('ShaderNodeMath')
-    radius_scale_math.operation = 'MULTIPLY'
-    radius_scale_math.location = (900, -100)
-    radius_scale_math.inputs[1].default_value = shape_texture_max_value * scale_radius * base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(radius_scale_math.inputs[1], shape_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
+    # Reconstruct raw physical Rsun radius, then run through the shared
+    # Mass/Rsun/LogR switch (Ben: "of course the spatial scale of all
+    # elements in the binary system should scale with the set Radial
+    # Scale") - same treatment as add_geo_nodes_profile's own
+    # shape_scale_math for the flat Roche-lobe tube.
+    raw_rsun_math = node_group.nodes.new('ShaderNodeMath')
+    raw_rsun_math.operation = 'MULTIPLY'
+    raw_rsun_math.location = (900, -100)
+    raw_rsun_math.inputs[1].default_value = shape_texture_max_value
+
+    radius_scale_math = add_radial_scale_switch(
+        node_group, raw_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+        log_radius_offset=log_radius_offset, location=(1100, -100),
+    )
 
     radial_scale_vec = node_group.nodes.new('ShaderNodeVectorMath')
     radial_scale_vec.operation = 'SCALE'
@@ -1279,7 +1968,7 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
     links.new(shape_image_input.outputs[0], shape_tex_node.inputs['Image'])
     links.new(uv_combine.outputs[0], shape_tex_node.inputs['Vector'])
     links.new(shape_tex_node.outputs['Color'], sep_color.inputs[0])
-    links.new(sep_color.outputs['Red'], radius_scale_math.inputs[0])
+    links.new(sep_color.outputs['Red'], raw_rsun_math.inputs[0])
 
     links.new(pos_flipped.outputs[0], radial_scale_vec.inputs[0])
     links.new(radius_scale_math.outputs[0], radial_scale_vec.inputs[3])
@@ -1299,23 +1988,26 @@ def add_geo_nodes_rochelobe_droplet(obj, shape_texture_path, shape_texture_max_v
         sep_dist_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
         sep_dist_text_node.location = (-400, -500)
 
-        scale_dist_math_node = node_group.nodes.new("ShaderNodeMath")
-        scale_dist_math_node.location = (-200, -500)
-        scale_dist_math_node.operation = "MULTIPLY"
-        scale_dist_math_node.inputs[1].default_value = \
-            distance_texture_max_value * scale_radius * distance_sign * base_mesh_radius
+        raw_dist_rsun_math = node_group.nodes.new("ShaderNodeMath")
+        raw_dist_rsun_math.location = (-200, -500)
+        raw_dist_rsun_math.operation = "MULTIPLY"
+        raw_dist_rsun_math.inputs[1].default_value = distance_texture_max_value
 
-        if binary_scale_source_obj is not None:
-            add_binary_scale_driver(scale_dist_math_node.inputs[1], distance_texture_max_value * base_mesh_radius, \
-                                     binary_scale_source_obj, sign=distance_sign)
+        scale_dist_math_node = add_radial_scale_switch(
+            node_group, raw_dist_rsun_math.outputs[0],
+            binary_scale_source_obj=binary_scale_source_obj,
+            radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+            sign=distance_sign, base_mesh_radius=base_mesh_radius, signed_position=False,
+            log_radius_offset=log_radius_offset, location=(0, -500),
+        )
 
         combine_dist_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
-        combine_dist_text_node.location = (0, -500)
+        combine_dist_text_node.location = (0, -700)
 
         links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
         links.new(image_node_dist.outputs[0], dist_texture_node.inputs[0])
         links.new(dist_texture_node.outputs[0], sep_dist_text_node.inputs[0])
-        links.new(sep_dist_text_node.outputs[0], scale_dist_math_node.inputs[0])
+        links.new(sep_dist_text_node.outputs[0], raw_dist_rsun_math.inputs[0])
         links.new(scale_dist_math_node.outputs[0], combine_dist_text_node.inputs[0])
         links.new(combine_dist_text_node.outputs[0], transform_node.inputs["Translation"])
 
@@ -1371,7 +2063,8 @@ def create_material_rochelobe_droplet(name, color=(0.55, 0.85, 1.0, 1.0), transp
 def add_geo_nodes_l1_marker(obj, distance_texture_path, distance_texture_max_value, \
                     nr_of_files=498, marker_scale=0.15, \
                     binary_scale_source_obj=None, base_mesh_radius=1.0, \
-                    marker_scale_source_obj=None):
+                    marker_scale_source_obj=None, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
     '''Positions a small marker object at the Lagrangian L1 point (between
     the two stars, where the two Roche lobes physically meet), using the
     same frame-driven single-scalar-texture pattern as add_geo_nodes_profile's
@@ -1453,14 +2146,23 @@ def add_geo_nodes_l1_marker(obj, distance_texture_path, distance_texture_max_val
     sep_dist_text_node = node_group.nodes.new("ShaderNodeSeparateXYZ")
     sep_dist_text_node.location = (-400, -300)
 
-    scale_dist_math_node = node_group.nodes.new("ShaderNodeMath")
-    scale_dist_math_node.location = (-200, -300)
-    scale_dist_math_node.operation = "MULTIPLY"
-    scale_dist_math_node.inputs[1].default_value = distance_texture_max_value * base_mesh_radius
+    # L1_dist_from_CM is already signed (positive toward star 2, negative
+    # toward star 1) - reconstruct the raw Rsun value, then run it through
+    # the shared Mass/Rsun/LogR switch (Ben: "of course the spatial scale
+    # of all elements in the binary system should scale with the set
+    # Radial Scale"), signed_position=True.
+    raw_dist_rsun_math = node_group.nodes.new("ShaderNodeMath")
+    raw_dist_rsun_math.location = (-200, -300)
+    raw_dist_rsun_math.operation = "MULTIPLY"
+    raw_dist_rsun_math.inputs[1].default_value = distance_texture_max_value
 
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(scale_dist_math_node.inputs[1], distance_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
+    scale_dist_math_node = add_radial_scale_switch(
+        node_group, raw_dist_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=True,
+        log_radius_offset=log_radius_offset, location=(0, -300),
+    )
 
     combine_dist_text_node = node_group.nodes.new("ShaderNodeCombineXYZ")
     combine_dist_text_node.location = (0, -300)
@@ -1498,7 +2200,7 @@ def add_geo_nodes_l1_marker(obj, distance_texture_path, distance_texture_max_val
     links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
     links.new(image_node_dist.outputs[0], dist_texture_node.inputs[0])
     links.new(dist_texture_node.outputs[0], sep_dist_text_node.inputs[0])
-    links.new(sep_dist_text_node.outputs[0], scale_dist_math_node.inputs[0])
+    links.new(sep_dist_text_node.outputs[0], raw_dist_rsun_math.inputs[0])
     links.new(scale_dist_math_node.outputs[0], combine_dist_text_node.inputs[0])
     links.new(combine_dist_text_node.outputs[0], transform_node.inputs["Translation"])
     links.new(marker_scale_node.outputs[0], transform_node.inputs["Scale"])
@@ -1531,65 +2233,492 @@ def _sample_scalar_texture(node_group, frame_vec_socket, image_path, x, y):
     return sep_node.outputs['X']
 
 # ######################################################
-# Mass-transfer stream connecting the two stars
+# Straight donor->accretor guide line (Ben: "add ... a BezierCurve that
+# is straight and has one endpoint fixed on star1 and the other endpoint
+# on star2. The curve should stay touching the stars like this the whole
+# time. Make the direction of the curve such that it points from the
+# donor to the accretor.") - built on
+# tulips3dGeometrySimple.make_donor_accretor_line's own REAL 2-point
+# Bezier spline (FREE handles).
+#
+# UNLIKE every other add_geo_nodes_* function in this file, this does
+# NOT use a Geometry Nodes modifier at all. First version did (a
+# GeometryNodeCurvePrimitiveLine), but Ben: "I asked you to make a
+# bezier curve, but that is not what you made. I want a bezier curve,
+# because I want to make it into a Force Field using Curve Guide. That
+# is not possible like this because the line is generated by geometry
+# nodes and has no vertices that make the start and end point of the
+# Curve Guide" - Curve Guide (like Follow Path and other curve-consuming
+# physics/constraints) reads the curve object's own BASE spline/point
+# data directly, never a Geometry Nodes modifier's evaluated output. So
+# this instead drives the curve's REAL point.co/handle_left/handle_right
+# directly via ordinary Blender drivers - genuine curve animation, the
+# same mechanism a human would get by keyframing points in Edit Mode,
+# just computed live instead of keyframed.
+#
+# The one real complication: drivers cannot sample an IMAGE TEXTURE
+# through Geometry Nodes' own machinery (the same "drivers can't sample
+# an animated image texture" limitation this whole addon works around
+# elsewhere via geo-nodes/stored attributes, e.g. an ATTRIBUTE holding a
+# per-frame-baked value instead of a live driver) - but a driver CAN call
+# an arbitrary registered Python function (a SCRIPTED driver, the same
+# technique already used for
+# tulips3d_radial_coordinate_mode_index/tulips3d_orbital_rotation_lookup
+# elsewhere in this file), and Python itself CAN read an Image
+# datablock's raw pixel data directly via image.pixels, entirely
+# independent of Geometry Nodes. So the baked r1/r2/radius1/radius2
+# per-frame textures are instead sampled straight out of image.pixels by
+# tulips3d_donor_accretor_line_x (registered in bpy.app.driver_namespace,
+# see register()/unregister()), replicating the exact same pixel-centered
+# frame->U mapping AND Linear/REPEAT sampling convention
+# _sample_scalar_texture's own GeometryNodeImageTexture node uses (see
+# _read_wide_texture_value) - so this curve's endpoints numerically match
+# each star's own actual surface position exactly, not just
+# approximately.
 # ######################################################
-def add_geo_nodes_mass_transfer_stream(obj, \
+def _read_wide_texture_value(image_name, u_frac, extension='REPEAT'):
+    '''Plain-Python replica of GeometryNodeImageTexture's own default
+    sampling (extension='REPEAT', interpolation='Linear' - verified
+    directly against a freshly-created node's own defaults) for a "wide"
+    single-row texture (width=n_frames, height=1 - the convention every
+    _sample_scalar_texture caller in this file already uses). u_frac is
+    the SAME [0,1] pixel-centered U coordinate
+    _add_time_index_driver-style callers already compute
+    ((time_index+0.5)/nr_of_files) - converted here back into continuous
+    pixel-index space (x = u_frac*width - 0.5) and linearly interpolated
+    between its two neighbouring pixel columns, wrapped (REPEAT) or
+    clamped (EXTEND) at the boundary exactly like the GPU/geo-nodes side
+    would. Returns 0.0 if the image can't be found (e.g. addon not fully
+    initialized yet) rather than raising - a scripted driver that raises
+    breaks Blender's whole depsgraph evaluation, not just this value.'''
+    img = bpy.data.images.get(image_name)
+    if img is None or img.size[0] <= 0:
+        return 0.0
+    width = img.size[0]
+    x = u_frac * width - 0.5
+    x0 = math.floor(x)
+    frac = x - x0
+    x1 = x0 + 1
+    if extension == 'EXTEND':
+        x0c = min(max(x0, 0), width - 1)
+        x1c = min(max(x1, 0), width - 1)
+    else:  # REPEAT
+        x0c = x0 % width
+        x1c = x1 % width
+    pixels = img.pixels
+    v0 = pixels[x0c * 4]
+    v1 = pixels[x1c * 4]
+    return v0 * (1.0 - frac) + v1 * frac
+
+
+def tulips3d_donor_accretor_line_x(curve_obj_name, which):
+    '''Registered in bpy.app.driver_namespace (see register()/unregister()).
+    which selects which of the curve's 6 driven X values to return, all
+    measured along the single shared X axis this project's binary
+    coordinate convention always places the donor-accretor line on
+    (Y=Z=0 always - verified against the earlier geo-nodes version's own
+    test output before this rewrite; Y/Z get their own separate constant-
+    0.0 drivers, added by add_donor_accretor_line_drivers, not routed
+    through this function at all):
+      0 = P0 (donor/star 1's own surface point, the curve's Start)
+      1 = H0 (P0's own right-side handle - placed at the 1/3 mark toward
+          P1, the standard placement for a straight AND evenly-paced
+          cubic Bezier segment)
+      2 = H1 (P1's own left-side handle - the 2/3 mark)
+      3 = P1 (accretor/star 2's own surface point, the curve's End)
+      4 = P0's own LEFT-side handle, mirrored outward through P0 (i.e.
+          P0 - (H0 - P0)) - has ZERO effect on this 2-point spline's own
+          rendered shape (only H0/H1 shape the single segment), but
+          Ben's own follow-up report ("one of them does nothing. The
+          other is constraint to a line") makes clear leaving it
+          UNDRIVEN (collapsed exactly onto P0, a zero-length handle) was
+          a real usability problem - Edit Mode makes it look/feel
+          "broken" (invisible/unselectable at zero length, and any edit
+          to it visibly "does nothing" since it's provably unused for
+          shape) rather than obviously-intentional. Mirroring it gives a
+          normal-looking, non-degenerate (but still driven/locked, so
+          not something the user can actually break) handle instead.
+      5 = P1's own RIGHT-side handle, mirrored outward through P1 the
+          same way (symmetric with case 4).
+    Star 1 is always the donor / star 2 always the accretor by this
+    project's own fixed convention (see add_l1_piecewise_x's own
+    docstring), so P0->P1 (this curve's own natural Start->End direction)
+    already IS "donor->accretor", no live detection needed.
+
+    Everything this needs (image names/max-values, nr_of_files,
+    base_mesh_radius, which object carries binaryScale/timeIndex) is
+    read off `curve_obj_name`'s own custom ID-properties (set once by
+    add_donor_accretor_line_drivers at build time) rather than passed as
+    literal driver-expression arguments - Blender's SCRIPTED driver
+    `.expression` field has a real, fairly small maximum length, and the
+    first version of this (12 arguments: 4 long image names + several
+    15-digit float literals + the object name twice) silently overran
+    it, TRUNCATING the expression string mid-literal - this produced a
+    real Python SyntaxError, but Blender only prints that to the console
+    ("Error in PyDriver: ... unterminated string literal"), not the UI,
+    and the driven property just silently evaluates to 0.0 - exactly
+    what every point/handle did the first time this was headless-tested
+    (caught by comparing against a DIRECT call to this same function
+    with the same arguments, which worked and returned the correct,
+    expected value - proving the underlying math was right all along,
+    only the driver expression's own length was the problem). Keeping
+    the expression down to just this function name + two short
+    arguments (curve_obj_name, which) sidesteps the limit entirely.
+
+    Deliberately RSUN-only (no Mass/LogR add_radial_scale_switch
+    equivalent here, unlike every geo-nodes-built object) - replicating
+    that switch's log10/sign-preserving logic in Python would add real
+    complexity for a mode `tulips3d_create_binary` currently locks out
+    entirely for binaries anyway (radialCoordinateMode is hardcoded to
+    RSUN there, not user-reachable - see tulips3d-radial-scale-system-
+    wide memory) - if that lock is ever lifted this would need updating
+    too, a known/accepted gap, not a silent one.'''
+    curve_obj = bpy.data.objects.get(curve_obj_name)
+    if curve_obj is None:
+        return 0.0
+    try:
+        r1_image_name = curve_obj["donor_accretor_r1_image"]
+        r1_max = curve_obj["donor_accretor_r1_max"]
+        radius1_image_name = curve_obj["donor_accretor_radius1_image"]
+        radius1_max = curve_obj["donor_accretor_radius1_max"]
+        r2_image_name = curve_obj["donor_accretor_r2_image"]
+        r2_max = curve_obj["donor_accretor_r2_max"]
+        radius2_image_name = curve_obj["donor_accretor_radius2_image"]
+        radius2_max = curve_obj["donor_accretor_radius2_max"]
+        nr_of_files = curve_obj["donor_accretor_nr_of_files"]
+        base_mesh_radius = curve_obj["donor_accretor_base_mesh_radius"]
+        binary_scale_obj_name = curve_obj["donor_accretor_binary_scale_obj"]
+    except KeyError:
+        return 0.0
+
+    # timeIndex/binaryScale both live on the SAME shared "Binary" empty
+    # in this addon's own convention.
+    scale_obj = bpy.data.objects.get(binary_scale_obj_name)
+    if scale_obj is None or not hasattr(scale_obj, 'timeIndex'):
+        return 0.0
+    binary_scale = scale_obj.binaryScale if hasattr(scale_obj, 'binaryScale') else 1.0
+
+    u = (scale_obj.timeIndex + 0.5) / nr_of_files
+    r1_val = _read_wide_texture_value(r1_image_name, u) * r1_max
+    radius1_val = _read_wide_texture_value(radius1_image_name, u) * radius1_max
+    r2_val = _read_wide_texture_value(r2_image_name, u) * r2_max
+    radius2_val = _read_wide_texture_value(radius2_image_name, u) * radius2_max
+
+    x0 = radius1_val - r1_val   # donor (star 1)'s own surface point, -X side: -r1_phys + radius1_phys
+    x1 = r2_val - radius2_val   # accretor (star 2)'s own surface point, +X side: +r2_phys - radius2_phys
+
+    if which == 0:
+        raw = x0
+    elif which == 1:
+        raw = (2.0 * x0 + x1) / 3.0
+    elif which == 2:
+        raw = (x0 + 2.0 * x1) / 3.0
+    elif which == 3:
+        raw = x1
+    elif which == 4:
+        raw = (4.0 * x0 - x1) / 3.0   # P0's own unused-for-shape handle, mirrored outward through P0
+    else:
+        raw = (4.0 * x1 - x0) / 3.0   # P1's own unused-for-shape handle, mirrored outward through P1
+
+    return base_mesh_radius * binary_scale * raw
+
+
+def add_donor_accretor_line_drivers(obj, \
                     r1_texture_path, r1_texture_max_value, \
                     r2_texture_path, r2_texture_max_value, \
                     radius1_texture_path, radius1_texture_max_value, \
                     radius2_texture_path, radius2_texture_max_value, \
-                    mdot_texture_path, mdot_texture_max_value, \
-                    mdot_data_min, mdot_data_max, \
                     nr_of_files=498, \
-                    thickness_source_obj=None, thickness=0.3, \
                     binary_scale_source_obj=None, base_mesh_radius=1.0):
-    '''Positions/sizes tulips3dGeometrySimple.make_mass_transfer_stream_mesh's
-    rest tube (spanning local x=-1 to +1) so it stretches, per frame, from
-    star 1's own surface to star 2's own surface - sampling each star's
-    distance-from-CM (r1/r2) AND its own radius (radius1/radius2, the
-    "Rmax_Rsun" texture already used elsewhere), so the endpoints land
-    exactly on each star's photosphere on the side facing the companion,
-    not at its center. Star 1 sits at negative X, star 2 at positive X (the
-    project-wide convention - see add_geo_nodes_profile's distance_sign),
-    so endpoint1 = -r1_phys + radius1_phys (moving INWARD/toward +X from
-    star 1's center by its own radius) and endpoint2 = +r2_phys -
-    radius2_phys (inward/toward -X from star 2's center). This is an
-    absolute-position calculation (Translation/vertex displacement, not
-    Scale), so base_mesh_radius must be folded in explicitly for every one
-    of these four sampled quantities - same reasoning as
-    add_geo_nodes_profile's distance/Translation handling.
+    '''Adds a driver to EVERY component (X, Y, Z) of BOTH points'
+    handle_left, and handle_right - 6 vectors x 3 components = 18 total
+    drivers. X is a real SCRIPTED driver (tulips3d_donor_accretor_line_x,
+    including "which" modes 4/5 for the two handles that don't actually
+    shape this 2-point spline's own rendered segment - see that
+    function's own docstring for why those are mirrored/driven too, not
+    left alone). Y/Z get a trivial constant "0" SCRIPTED driver on every
+    single vector (this project's binary coordinate convention always
+    keeps the donor-accretor axis exactly on X) - Ben, after the first
+    (X-only) version: "the control points of the curve are weird, one of
+    them does nothing. The other is constraint to a line" - leaving Y/Z
+    UNDRIVEN (freely editable, only their static rest value happened to
+    be 0) meant Blender showed each point/handle as PARTIALLY driven
+    (X locked/purple, Y/Z still normal/editable), which is genuinely
+    confusing to interact with in Edit Mode and lets a user's own
+    accidental Y/Z edit silently desync the curve from a straight line -
+    driving Y/Z too (even though the value never changes) locks the
+    whole vector consistently, matching every other fully-computed
+    object in this addon (none of which are meant to be hand-edited at
+    all).
 
-    Opacity is driven by mdot (the same "log_abs_mdot" texture already used
-    to color the Roche-lobe tubes' Mdot_attr) - Ben: "make it more opaque
-    when the mdot is higher and more transparent and invisible when mdot is
-    low." log_abs_mdot is baked as abs(value)/max(abs(value)) with the
-    ORIGINAL (negative) max stored separately (see
-    DataPrepTulips3D.mesa_data_interp.save_to_texture's log_abs_mdot
-    special case) - reconstructed here via sampled*mdot_texture_max_value,
-    exactly like every other texture's max_value convention. mdot_data_min/
-    mdot_data_max (the actual min/max of this specific run's raw
-    log_abs_mdot array, computed once in Python at build time - see
-    __init__.py) calibrate the opacity ramp to this dataset's own dynamic
-    range: opacity_signal = (log_mdot - mdot_data_min) / (mdot_data_max -
-    mdot_data_min), so 0 at the quietest frame in the whole run and 1 at
-    the most active one. Mix Shader Fac (the actual transparency value,
-    0=opaque/1=transparent - see create_material_mass_transfer_stream) is
-    1-opacity_signal, so peak transfer -> fully opaque, quiescent ->
-    fully transparent/invisible. Stored as a per-vertex "StreamOpacity"
-    named attribute (not a driver - drivers cannot sample an animated image
-    texture) that the material reads via a plain Attribute node, same
-    established pattern as TeffAttribute/Mdot_attr elsewhere in this file.
+    Each texture is loaded once here (load_texture, same as every other
+    add_geo_nodes_* function). Everything tulips3d_donor_accretor_line_x
+    needs at runtime (image names, max-values, nr_of_files,
+    base_mesh_radius, which object carries binaryScale/timeIndex) is
+    stashed as custom ID-properties directly on obj itself (same
+    "store baked data as custom properties" convention already used
+    throughout this addon for prepped-data dicts) - see that function's
+    own docstring for why (a driver-expression-length limit, found the
+    hard way).'''
+    img_r1 = load_texture(r1_texture_path)
+    img_r2 = load_texture(r2_texture_path)
+    img_radius1 = load_texture(radius1_texture_path)
+    img_radius2 = load_texture(radius2_texture_path)
 
-    thickness_source_obj (the shared "Binary" empty): if given, the tube's
-    uniform Y/Z Scale is driven by thickness_source_obj.massTransferThickness
-    combined with binaryScale (same two-variable driver shape as
-    add_geo_nodes_profile's shape_tube_radius) - lets one sidebar slider
-    resize the whole stream. thickness is the static fallback/initial value
-    when no shared source is given.'''
+    obj["donor_accretor_r1_image"] = img_r1.name
+    obj["donor_accretor_r1_max"] = r1_texture_max_value
+    obj["donor_accretor_radius1_image"] = img_radius1.name
+    obj["donor_accretor_radius1_max"] = radius1_texture_max_value
+    obj["donor_accretor_r2_image"] = img_r2.name
+    obj["donor_accretor_r2_max"] = r2_texture_max_value
+    obj["donor_accretor_radius2_image"] = img_radius2.name
+    obj["donor_accretor_radius2_max"] = radius2_texture_max_value
+    obj["donor_accretor_nr_of_files"] = nr_of_files
+    obj["donor_accretor_base_mesh_radius"] = base_mesh_radius
+    obj["donor_accretor_binary_scale_obj"] = binary_scale_source_obj.name if binary_scale_source_obj is not None else ""
+
+    spline = obj.data.splines[0]
+    p0 = spline.bezier_points[0]
+    p1 = spline.bezier_points[1]
+
+    for target, prop, which in (
+        (p0, 'co', 0),
+        (p0, 'handle_right', 1),
+        (p1, 'handle_left', 2),
+        (p1, 'co', 3),
+        (p0, 'handle_left', 4),   # unused-for-shape, mirrored outward through p0 (see tulips3d_donor_accretor_line_x)
+        (p1, 'handle_right', 5),  # unused-for-shape, mirrored outward through p1
+    ):
+        dr = target.driver_add(prop, 0).driver  # index 0 = X component
+        dr.type = 'SCRIPTED'
+        dr.expression = f"tulips3d_donor_accretor_line_x('{obj.name}', {which})"
+
+    # Y (index 1) and Z (index 2) of every one of the 6 vectors above are
+    # always 0.0 by this project's fixed binary coordinate convention, but
+    # left UNDRIVEN they stay freely editable in Blender's UI, which is
+    # exactly what Ben reported as "weird control points ... constraint to
+    # a line" - a trivial constant-"0" SCRIPTED driver on each locks the
+    # whole vector consistently instead of leaving it half-driven.
+    for target in (p0, p1):
+        for prop in ('co', 'handle_left', 'handle_right'):
+            for index in (1, 2):
+                dr = target.driver_add(prop, index).driver
+                dr.type = 'SCRIPTED'
+                dr.expression = "0"
+
+# ######################################################
+# Simple flat-color emissive material for the donor->accretor guide line
+# curve (plain, not opacity-attributed like the mass-transfer stream -
+# this line has no mdot-driven visibility concept, it's a static
+# geometric reference).
+# ######################################################
+def create_material_donor_accretor_line(name, color=(0.9, 0.9, 0.9, 1.0), strength=2.0):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+    links = mat.node_tree.links
+
+    node_emission = nodes.new(type='ShaderNodeEmission')
+    node_emission.inputs[0].default_value = color
+    node_emission.inputs[1].default_value = strength
+    node_emission.location = -200, 0
+
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+    node_output.location = 100, 0
+
+    links.new(node_emission.outputs[0], node_output.inputs[0])
+
+    return mat
+
+# ######################################################
+# Shader for the ParticleMassTransfer instance-object sphere (see
+# tulips3d_create_binary's own donor-accretor-line block) - a noisy blue
+# emissive "ember" look for the donor's own mass-transfer particle
+# stream. Ben gave this exact node graph directly (screenshot): Noise
+# Texture (3D/fBM) -> Color Ramp (RGB/Linear) -> Emission -> Material
+# Output, plus the two Color Ramp stop colors as exact hex values
+# (#01D5FFFF / #0129FFFF) in a follow-up message.
+#
+# Those hex values are sRGB (as typed into Blender's own color-picker
+# Hex field), but a ColorRampElement's own `.color` is set directly in
+# LINEAR space via the Python API (unlike the Hex field's own widget,
+# which converts for you) - converted here explicitly (standard sRGB
+# EOTF: linear = c/12.92 if c<=0.04045 else ((c+0.055)/1.055)**2.4) so
+# the RESULT actually matches what typing those hex codes into the UI
+# would produce, not the raw hex-as-linear numbers.
+# ######################################################
+def create_material_particle_mass_transfer(name, strength=15.0, emission_strength_source_obj=None):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    nodes.clear()
+    links = mat.node_tree.links
+
+    node_noise = nodes.new(type='ShaderNodeTexNoise')
+    node_noise.noise_dimensions = '3D'
+    node_noise.noise_type = 'FBM'
+    node_noise.normalize = True
+    node_noise.inputs['Scale'].default_value = 1.0
+    node_noise.inputs['Detail'].default_value = 2.0
+    node_noise.inputs['Roughness'].default_value = 0.5
+    node_noise.inputs['Lacunarity'].default_value = 2.0
+    node_noise.inputs['Distortion'].default_value = 0.0
+    node_noise.location = -600, 0
+
+    node_ramp = nodes.new(type='ShaderNodeValToRGB')
+    node_ramp.color_ramp.color_mode = 'RGB'
+    node_ramp.color_ramp.interpolation = 'LINEAR'
+    node_ramp.color_ramp.elements[0].position = 0.0
+    node_ramp.color_ramp.elements[0].color = _srgb_hex_to_linear_rgba("01D5FF")
+    node_ramp.color_ramp.elements[1].position = 1.0
+    node_ramp.color_ramp.elements[1].color = _srgb_hex_to_linear_rgba("0129FF")
+    node_ramp.location = -300, 0
+
+    node_emission = nodes.new(type='ShaderNodeEmission')
+    node_emission.inputs['Strength'].default_value = strength
+    node_emission.location = 0, 0
+    # Ben: "add the Emission Strength from the shader of the
+    # ParticleMassTransfer object into the Sidebar... Place it under the
+    # Mass Transfer section" - live sidebar slider, same simple
+    # value=property driver shape as starEmissionStrength above (a plain
+    # node-socket default_value, unlike the object-transform/threshold-
+    # comparison case in add_mass_transfer_particle_scale_driver, so no
+    # baked-array/scripted-lookup detour is needed here).
+    if emission_strength_source_obj is not None:
+        dr = node_emission.inputs['Strength'].driver_add("default_value").driver
+        var = dr.variables.new()
+        var.name = "strength"
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = emission_strength_source_obj
+        var.targets[0].data_path = "massTransferParticleEmissionStrength"
+        dr.expression = "strength"
+
+    node_output = nodes.new(type='ShaderNodeOutputMaterial')
+    node_output.location = 300, 0
+
+    links.new(node_noise.outputs['Color'], node_ramp.inputs['Fac'])
+    links.new(node_ramp.outputs['Color'], node_emission.inputs['Color'])
+    links.new(node_emission.outputs['Emission'], node_output.inputs['Surface'])
+
+    return mat
+
+
+def _srgb_hex_to_linear_rgba(hex_str):
+    '''"RRGGBB" (as typed into Blender's own color-picker Hex field,
+    i.e. sRGB) -> a (r, g, b, 1.0) tuple in LINEAR space, matching what
+    ColorRampElement.color/any shader color socket actually stores.'''
+    def channel(c):
+        c = c / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r = channel(int(hex_str[0:2], 16))
+    g = channel(int(hex_str[2:4], 16))
+    b = channel(int(hex_str[4:6], 16))
+    return (r, g, b, 1.0)
+
+# ######################################################
+# Mass-transfer PARTICLE stream (Ben: "I want the donor to emit particles
+# towards the accretor, but the nr of particles should be proportional to
+# the mass transfer... The dynamics of the particles should be governed
+# by the potential you calculated... When the particle hits the accretor
+# it should be destroyed. Also if the particle flies away from the
+# system, it should be destroyed" - then, after two rounds of iterating on
+# the underlying physics (see DataPrepTulips3D.mass_transfer_particles):
+# "let's take out the Coriolis force... show the mass transfer between
+# the stars"). Instances a small sphere on each surviving point of
+# tulips3dGeometrySimple.make_particle_pool_mesh's bare point cloud - see
+# that function's docstring for the overall design (one baked EXR image
+# SEQUENCE, one file per "pool keyframe", each packing a whole
+# (n_particles, n_local_steps+1) trajectory grid as R=x,G=y,B=z,A=alive).
+# ######################################################
+def add_geo_nodes_particle_pool(obj, \
+                    pool_texture_path, pool_x_max_value, pool_y_max_value, pool_z_max_value, \
+                    n_particles, n_local_steps, n_keyframes, n_frames_total, \
+                    r1_texture_path, r1_texture_max_value, \
+                    mdot_texture_path, mdot_texture_max_value, mdot_data_min, mdot_data_max, \
+                    nr_of_files=498, particle_radius=0.05, \
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    rate_source_obj=None, flow_speed_source_obj=None):
+    '''Ben, after the first version: "I only see one particle... it can
+    hardly be seen at all. First of, there needs to be a whole stream of
+    particles." Root cause: every particle sampled the exact SAME local
+    step (driven only by scene time, not by the particle's own Index), so
+    all n_particles were always at the same point in their shared flight
+    simultaneously - since they launch from ~the same spot (L1) with only
+    small perturbations, that made them one small moving clump, not a
+    stream; combined with a low mdot-scaled visible_count at the default
+    timeIndex, this often meant literally one 42-vertex sphere was
+    visible (not an overlap illusion - confirmed directly). Fixed by
+    staggering each particle's own local-step phase by its Index (see
+    stagger_math/staggered_step below), spread evenly across the full
+    local-step range, so at any one moment some particles are freshly
+    launched near L1 and others are already near the accretor - a real
+    flowing stream. Also added a HARD mdot_threshold_compare gate
+    (Object.massTransferMdotThreshold, log10 Msun/yr, default -7.0 per
+    Ben's own suggested "10^-7 Msun/yr") - below this, ALL particles are
+    deleted regardless of massTransferParticleRate, not just faded down
+    toward (but never quite reaching) zero.
+
+    Two clocks are at work here, deliberately NOT the same one:
+
+    1. WHICH POOL KEYFRAME (the image SEQUENCE's own Frame selector) is
+    driven by time_index, same as every other per-MESA-frame quantity in
+    this addon - but since only n_keyframes of the n_frames_total actual
+    resampled MESA frames got a baked trajectory pool (see
+    mass_transfer_particles.bake_particle_pool's own docstring - q only
+    drifts slowly, baking a full pool at every single frame would cost
+    several GB for no benefit), the Frame driver has to rescale time_index
+    onto the smaller keyframe range: keyframe = time_index /
+    (n_frames_total-1) * (n_keyframes-1). This reproduces (to within
+    Blender's own nearest-frame rounding of a fractional Frame input) the
+    SAME np.linspace mapping bake_particle_pool used when picking which
+    actual MESA frames to bake - exact agreement isn't needed since q
+    barely changes between neighboring frames anyway.
+
+    2. WHICH LOCAL STEP within a keyframe's own (short, ~1-2 dimensionless
+    time units) flight is shown is a completely SEPARATE, fast, looping
+    clock based on GeometryNodeInputSceneTime's raw Frame output (real
+    Blender playback time) - NOT time_index. time_index only advances when
+    the user keyframes it (deliberately slow, one MESA snapshot at a time);
+    tying the particles' flight to it would make them crawl in lockstep
+    with MESA-frame scrubbing instead of continuously flowing, which is
+    the whole visual point of "show the mass transfer between the stars".
+    local_step = (scene_frame * flow_speed) modulo n_local_steps, so the
+    WHOLE pool synchronously replays its L1->companion flight on a loop,
+    independent of which keyframe/MESA-frame is currently showing -
+    flow_speed_source_obj.massTransferFlowSpeed (Binary-System-wide) sets
+    how many local steps advance per Blender frame.
+
+    Dead particles (the baked Alpha/alive channel, sampled at the SAME UV
+    as position) are deleted each local step rather than left frozen in
+    place - the same replay makes them "respawn" at L1 next loop.
+
+    Live particle COUNT: on top of the always-baked pool, only a
+    mdot-scaled FRACTION is shown at any moment (Ben: "the nr of particles
+    should be proportional to the mass transfer (proportionality constant
+    should be a setting)") - using this same mdot_data_min/max calibration
+    (the "log_abs_mdot" texture's own per-run dynamic-range
+    normalization, computed once in __init__.py and passed to every
+    mdot-driven object in the binary), scaled by
+    rate_source_obj.massTransferParticleRate (the requested proportionality
+    constant) into a visible_count compared against each point's own Index
+    - points beyond it are deleted too, alongside the dead ones above.
+
+    capture_radius/donor_radius/escape_radius are NOT exposed here as live
+    Blender settings, unlike the other options above - they govern the
+    actual PHYSICS SIMULATION (mass_transfer_particles.integrate_particles),
+    so changing them means re-baking trajectories in DataPrepTulips3D, not
+    a live driver in Blender.'''
+    img_pool = load_texture(pool_texture_path)
+    img_pool.source = 'SEQUENCE'
+    img_pool.colorspace_settings.name = 'Non-Color'
+    img_r1 = load_texture(r1_texture_path)
+    img_mdot = load_texture(mdot_texture_path)
+
     node_group_name = "NodeGroup"
     node_group = bpy.data.node_groups.new(name=node_group_name, type='GeometryNodeTree')
 
-    mod_name = "mod_MassTransferStream"
+    mod_name = "mod_ParticlePool"
     geom_mod = obj.modifiers.new(name=mod_name, type='NODES')
     geom_mod.node_group = node_group
 
@@ -1597,214 +2726,383 @@ def add_geo_nodes_mass_transfer_stream(obj, \
     node_group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
 
     input_node = node_group.nodes.new('NodeGroupInput')
-    input_node.location = (-1400, 0)
+    input_node.location = (-2000, 0)
     output_node = node_group.nodes.new('NodeGroupOutput')
-    output_node.location = (1600, 0)
+    output_node.location = (1800, 0)
 
-    # Shared pixel-centered frame->Vector.X, reused for every scalar sample
-    # below (same convention as add_geo_nodes_profile/add_geo_nodes_l1_marker).
+    # --- V coordinate: which PARTICLE (this point's own Index), pixel-centered ---
+    index_node = node_group.nodes.new('GeometryNodeInputIndex')
+    index_node.location = (-2000, -300)
+
+    v_add = node_group.nodes.new('ShaderNodeMath')
+    v_add.operation = 'ADD'
+    v_add.location = (-1800, -300)
+    v_add.inputs[1].default_value = 0.5
+    node_group.links.new(index_node.outputs[0], v_add.inputs[0])
+
+    v_final = node_group.nodes.new('ShaderNodeMath')
+    v_final.operation = 'DIVIDE'
+    v_final.location = (-1600, -300)
+    v_final.inputs[1].default_value = float(n_particles)
+    node_group.links.new(v_add.outputs[0], v_final.inputs[0])
+
+    # --- U coordinate: which LOCAL STEP (fast scene-time clock, wraps) ---
+    scene_time_node = node_group.nodes.new('GeometryNodeInputSceneTime')
+    scene_time_node.location = (-2000, -600)
+
+    flow_speed_math = node_group.nodes.new('ShaderNodeMath')  # scene_frame * flow_speed
+    flow_speed_math.operation = 'MULTIPLY'
+    flow_speed_math.location = (-1800, -600)
+    flow_speed_math.inputs[1].default_value = 1.0
+    if flow_speed_source_obj is not None:
+        dr_flow = flow_speed_math.inputs[1].driver_add("default_value").driver
+        var_flow = dr_flow.variables.new()
+        var_flow.name = "flow_speed"
+        var_flow.targets[0].id_type = 'OBJECT'
+        var_flow.targets[0].id = flow_speed_source_obj
+        var_flow.targets[0].data_path = "massTransferFlowSpeed"
+        dr_flow.expression = "flow_speed"
+    node_group.links.new(scene_time_node.outputs['Frame'], flow_speed_math.inputs[0])
+
+    # Stagger each particle's own phase by its Index, spread evenly across
+    # the full local-step range (Ben: "there needs to be a whole stream of
+    # particles" - it "can hardly be seen at all"). Without this, EVERY
+    # particle used the exact same (scene_frame*flow_speed) local step, so
+    # all n_particles were always at the SAME point in their own flight
+    # simultaneously - since they're all launched from ~the same spot (L1)
+    # with only small perturbations, that made them a single tight-moving
+    # clump rather than a stream (confirmed directly against the raw baked
+    # trajectory: at any one local step, all particles sit within ~1% of
+    # the trajectory's own overall span of each other). Staggering means
+    # at any given moment some particles are freshly launched near L1 and
+    # others are already near the accretor, all simultaneously visible -
+    # a genuine flowing stream instead of a single blob moving as one.
+    stagger_math = node_group.nodes.new('ShaderNodeMath')  # index * stagger_step
+    stagger_math.operation = 'MULTIPLY'
+    stagger_math.location = (-1800, -750)
+    stagger_math.inputs[1].default_value = float(n_local_steps + 1) / float(n_particles)
+    node_group.links.new(index_node.outputs[0], stagger_math.inputs[0])
+
+    staggered_step = node_group.nodes.new('ShaderNodeMath')  # flow clock + this particle's own phase offset
+    staggered_step.operation = 'ADD'
+    staggered_step.location = (-1700, -650)
+    node_group.links.new(flow_speed_math.outputs[0], staggered_step.inputs[0])
+    node_group.links.new(stagger_math.outputs[0], staggered_step.inputs[1])
+
+    local_step_wrap = node_group.nodes.new('ShaderNodeMath')  # modulo n_local_steps
+    local_step_wrap.operation = 'MODULO'
+    local_step_wrap.location = (-1600, -600)
+    local_step_wrap.inputs[1].default_value = float(n_local_steps + 1)
+    node_group.links.new(staggered_step.outputs[0], local_step_wrap.inputs[0])
+
+    u_add = node_group.nodes.new('ShaderNodeMath')
+    u_add.operation = 'ADD'
+    u_add.location = (-1400, -600)
+    u_add.inputs[1].default_value = 0.5
+    node_group.links.new(local_step_wrap.outputs[0], u_add.inputs[0])
+
+    u_final = node_group.nodes.new('ShaderNodeMath')
+    u_final.operation = 'DIVIDE'
+    u_final.location = (-1200, -600)
+    u_final.inputs[1].default_value = float(n_local_steps + 1)
+    node_group.links.new(u_add.outputs[0], u_final.inputs[0])
+
+    uv_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    uv_combine.location = (-1000, -450)
+    node_group.links.new(u_final.outputs[0], uv_combine.inputs[0])
+    node_group.links.new(v_final.outputs[0], uv_combine.inputs[1])
+
+    # --- Which pool keyframe (image-sequence Frame selector), from time_index ---
+    pool_image_input = node_group.nodes.new('GeometryNodeInputImage')
+    pool_image_input.image = img_pool
+    pool_image_input.location = (-1000, -700)
+
+    pool_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+    pool_tex_node.location = (-800, -500)
+    pool_tex_node.extension = 'EXTEND'
+    pool_tex_node.interpolation = 'Closest'  # each pixel IS one particle's one local step - no blending between neighbors
+    node_group.links.new(pool_image_input.outputs[0], pool_tex_node.inputs[0])
+    node_group.links.new(uv_combine.outputs[0], pool_tex_node.inputs[1])
+    if binary_scale_source_obj is not None:
+        _add_time_index_driver(
+            pool_tex_node.inputs['Frame'], "default_value", binary_scale_source_obj,
+            expression=f"time_index / {max(n_frames_total - 1, 1)} * {n_keyframes - 1}")
+
+    pool_sep_color = node_group.nodes.new('FunctionNodeSeparateColor')
+    pool_sep_color.location = (-600, -500)
+    node_group.links.new(pool_tex_node.outputs['Color'], pool_sep_color.inputs[0])
+
+    # --- Denormalize x/y/z (Rsun) ---
+    x_unnorm = node_group.nodes.new('ShaderNodeMath')
+    x_unnorm.operation = 'MULTIPLY'
+    x_unnorm.location = (-400, -400)
+    x_unnorm.inputs[1].default_value = pool_x_max_value
+    node_group.links.new(pool_sep_color.outputs['Red'], x_unnorm.inputs[0])
+
+    y_unnorm = node_group.nodes.new('ShaderNodeMath')
+    y_unnorm.operation = 'MULTIPLY'
+    y_unnorm.location = (-400, -550)
+    y_unnorm.inputs[1].default_value = pool_y_max_value
+    node_group.links.new(pool_sep_color.outputs['Green'], y_unnorm.inputs[0])
+
+    z_unnorm = node_group.nodes.new('ShaderNodeMath')
+    z_unnorm.operation = 'MULTIPLY'
+    z_unnorm.location = (-400, -700)
+    z_unnorm.inputs[1].default_value = pool_z_max_value
+    node_group.links.new(pool_sep_color.outputs['Blue'], z_unnorm.inputs[0])
+
+    # --- r1(t) CM-shift (Rsun), same convention as add_geo_nodes_potential_surface/
+    # add_geo_nodes_equipotential_ring - the baked pool's own (x,y) frame has
+    # star 1/the donor at the local origin, but the actual star objects are
+    # CM-centered. ---
     frame_input_vector_node = node_group.nodes.new("FunctionNodeInputVector")
-    frame_input_vector_node.location = (-1400, -200)
+    frame_input_vector_node.location = (-2000, -1000)
     if binary_scale_source_obj is not None:
         _add_time_index_driver(frame_input_vector_node, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
     scale_frame_vector_node = node_group.nodes.new("ShaderNodeVectorMath")
     scale_frame_vector_node.operation = "SCALE"
-    scale_frame_vector_node.location = (-1200, -200)
+    scale_frame_vector_node.location = (-1800, -1000)
     scale_frame_vector_node.inputs[3].default_value = 1. / nr_of_files
     node_group.links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
-    frame_vec = scale_frame_vector_node.outputs[0]
 
-    # --- Distance-from-CM + own-radius sampling for both stars ---
-    r1_raw = _sample_scalar_texture(node_group, frame_vec, r1_texture_path, -900, 300)
-    r2_raw = _sample_scalar_texture(node_group, frame_vec, r2_texture_path, -900, 100)
-    radius1_raw = _sample_scalar_texture(node_group, frame_vec, radius1_texture_path, -900, -100)
-    radius2_raw = _sample_scalar_texture(node_group, frame_vec, radius2_texture_path, -900, -300)
+    r1_image_input = node_group.nodes.new("GeometryNodeInputImage")
+    r1_image_input.image = img_r1
+    r1_image_input.location = (-1600, -1000)
 
-    x1_math = node_group.nodes.new('ShaderNodeMath')  # -r1_phys (star 1: negative X)
-    x1_math.operation = 'MULTIPLY'
-    x1_math.location = (-700, 300)
-    x1_math.inputs[1].default_value = -1.0 * r1_texture_max_value * base_mesh_radius
+    r1_texture_node = node_group.nodes.new("GeometryNodeImageTexture")
+    r1_texture_node.location = (-1400, -1000)
+    r1_texture_node.extension = 'EXTEND'
+    node_group.links.new(r1_image_input.outputs[0], r1_texture_node.inputs[0])
+    node_group.links.new(scale_frame_vector_node.outputs[0], r1_texture_node.inputs[1])
+
+    r1_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    r1_sep_xyz.location = (-1200, -1000)
+    node_group.links.new(r1_texture_node.outputs[0], r1_sep_xyz.inputs[0])
+
+    r1_scale_math = node_group.nodes.new("ShaderNodeMath")
+    r1_scale_math.operation = "MULTIPLY"
+    r1_scale_math.location = (-1000, -1000)
+    r1_scale_math.inputs[1].default_value = r1_texture_max_value
+    node_group.links.new(r1_sep_xyz.outputs['X'], r1_scale_math.inputs[0])
+
+    x_shifted = node_group.nodes.new('ShaderNodeMath')
+    x_shifted.operation = 'SUBTRACT'
+    x_shifted.location = (-200, -400)
+    node_group.links.new(x_unnorm.outputs[0], x_shifted.inputs[0])
+    node_group.links.new(r1_scale_math.outputs[0], x_shifted.inputs[1])
+
+    # --- Rsun -> Blender units (binaryScale-driven) ---
+    x_units = node_group.nodes.new('ShaderNodeMath')
+    x_units.operation = 'MULTIPLY'
+    x_units.location = (0, -400)
+    x_units.inputs[1].default_value = base_mesh_radius
     if binary_scale_source_obj is not None:
-        add_binary_scale_driver(x1_math.inputs[1], r1_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj, sign=-1.0)
+        add_binary_scale_driver(x_units.inputs[1], base_mesh_radius, binary_scale_source_obj)
+    node_group.links.new(x_shifted.outputs[0], x_units.inputs[0])
 
-    x2_math = node_group.nodes.new('ShaderNodeMath')  # +r2_phys (star 2: positive X)
-    x2_math.operation = 'MULTIPLY'
-    x2_math.location = (-700, 100)
-    x2_math.inputs[1].default_value = r2_texture_max_value * base_mesh_radius
+    y_units = node_group.nodes.new('ShaderNodeMath')
+    y_units.operation = 'MULTIPLY'
+    y_units.location = (0, -550)
+    y_units.inputs[1].default_value = base_mesh_radius
     if binary_scale_source_obj is not None:
-        add_binary_scale_driver(x2_math.inputs[1], r2_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
+        add_binary_scale_driver(y_units.inputs[1], base_mesh_radius, binary_scale_source_obj)
+    node_group.links.new(y_unnorm.outputs[0], y_units.inputs[0])
 
-    radius1_math = node_group.nodes.new('ShaderNodeMath')
-    radius1_math.operation = 'MULTIPLY'
-    radius1_math.location = (-700, -100)
-    radius1_math.inputs[1].default_value = radius1_texture_max_value * base_mesh_radius
+    z_units = node_group.nodes.new('ShaderNodeMath')
+    z_units.operation = 'MULTIPLY'
+    z_units.location = (0, -700)
+    z_units.inputs[1].default_value = base_mesh_radius
     if binary_scale_source_obj is not None:
-        add_binary_scale_driver(radius1_math.inputs[1], radius1_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
+        add_binary_scale_driver(z_units.inputs[1], base_mesh_radius, binary_scale_source_obj)
+    node_group.links.new(z_unnorm.outputs[0], z_units.inputs[0])
 
-    radius2_math = node_group.nodes.new('ShaderNodeMath')
-    radius2_math.operation = 'MULTIPLY'
-    radius2_math.location = (-700, -300)
-    radius2_math.inputs[1].default_value = radius2_texture_max_value * base_mesh_radius
+    position_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
+    position_combine.location = (200, -500)
+    node_group.links.new(x_units.outputs[0], position_combine.inputs[0])
+    node_group.links.new(y_units.outputs[0], position_combine.inputs[1])
+    node_group.links.new(z_units.outputs[0], position_combine.inputs[2])
+
+    set_position_node = node_group.nodes.new('GeometryNodeSetPosition')
+    set_position_node.location = (400, 0)
+    node_group.links.new(input_node.outputs[0], set_position_node.inputs[0])
+    node_group.links.new(position_combine.outputs[0], set_position_node.inputs['Position'])
+
+    # --- Deletion selection: dead (Alpha<0.5) OR beyond the live mdot-scaled count ---
+    alive_compare = node_group.nodes.new('FunctionNodeCompare')
+    alive_compare.data_type = 'FLOAT'
+    alive_compare.operation = 'LESS_THAN'
+    alive_compare.location = (-200, -900)
+    alive_compare.inputs[1].default_value = 0.5
+    node_group.links.new(pool_tex_node.outputs['Alpha'], alive_compare.inputs[0])
+
+    # mdot-driven visible count (same wide single-image "data_t" sampling
+    # convention as _sample_scalar_texture, time_index-based - NOT the fast
+    # scene-time clock, since how MUCH is transferring is a real physical
+    # per-MESA-frame quantity, unlike the decorative flight loop above)
+    mdot_frame_input_vector = node_group.nodes.new("FunctionNodeInputVector")
+    mdot_frame_input_vector.location = (-2000, -1300)
     if binary_scale_source_obj is not None:
-        add_binary_scale_driver(radius2_math.inputs[1], radius2_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
+        _add_time_index_driver(mdot_frame_input_vector, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
 
-    node_group.links.new(r1_raw, x1_math.inputs[0])
-    node_group.links.new(r2_raw, x2_math.inputs[0])
-    node_group.links.new(radius1_raw, radius1_math.inputs[0])
-    node_group.links.new(radius2_raw, radius2_math.inputs[0])
+    mdot_scale_vec = node_group.nodes.new("ShaderNodeVectorMath")
+    mdot_scale_vec.operation = "SCALE"
+    mdot_scale_vec.location = (-1800, -1300)
+    mdot_scale_vec.inputs[3].default_value = 1. / nr_of_files
+    node_group.links.new(mdot_frame_input_vector.outputs[0], mdot_scale_vec.inputs[0])
 
-    # endpoint1 = x1 + radius1 (inward, toward +X, from star 1's center to its surface)
-    endpoint1_math = node_group.nodes.new('ShaderNodeMath')
-    endpoint1_math.operation = 'ADD'
-    endpoint1_math.location = (-500, 200)
-    node_group.links.new(x1_math.outputs[0], endpoint1_math.inputs[0])
-    node_group.links.new(radius1_math.outputs[0], endpoint1_math.inputs[1])
+    mdot_image_input = node_group.nodes.new('GeometryNodeInputImage')
+    mdot_image_input.image = img_mdot
+    mdot_image_input.location = (-1600, -1300)
 
-    # endpoint2 = x2 - radius2 (inward, toward -X, from star 2's center to its surface)
-    endpoint2_math = node_group.nodes.new('ShaderNodeMath')
-    endpoint2_math.operation = 'SUBTRACT'
-    endpoint2_math.location = (-500, -200)
-    node_group.links.new(x2_math.outputs[0], endpoint2_math.inputs[0])
-    node_group.links.new(radius2_math.outputs[0], endpoint2_math.inputs[1])
+    mdot_tex_node = node_group.nodes.new('GeometryNodeImageTexture')
+    mdot_tex_node.location = (-1400, -1300)
+    node_group.links.new(mdot_image_input.outputs[0], mdot_tex_node.inputs[0])
+    node_group.links.new(mdot_scale_vec.outputs[0], mdot_tex_node.inputs[1])
 
-    midpoint_add = node_group.nodes.new('ShaderNodeMath')
-    midpoint_add.operation = 'ADD'
-    midpoint_add.location = (-300, 100)
-    node_group.links.new(endpoint1_math.outputs[0], midpoint_add.inputs[0])
-    node_group.links.new(endpoint2_math.outputs[0], midpoint_add.inputs[1])
+    mdot_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
+    mdot_sep_xyz.location = (-1200, -1300)
+    node_group.links.new(mdot_tex_node.outputs[0], mdot_sep_xyz.inputs[0])
 
-    midpoint_math = node_group.nodes.new('ShaderNodeMath')
-    midpoint_math.operation = 'MULTIPLY'
-    midpoint_math.inputs[1].default_value = 0.5
-    midpoint_math.location = (-100, 100)
-    node_group.links.new(midpoint_add.outputs[0], midpoint_math.inputs[0])
+    mdot_unnorm = node_group.nodes.new('ShaderNodeMath')
+    mdot_unnorm.operation = 'MULTIPLY'
+    mdot_unnorm.location = (-1000, -1300)
+    mdot_unnorm.inputs[1].default_value = mdot_texture_max_value
+    node_group.links.new(mdot_sep_xyz.outputs['X'], mdot_unnorm.inputs[0])
 
-    halflen_sub = node_group.nodes.new('ShaderNodeMath')
-    halflen_sub.operation = 'SUBTRACT'
-    halflen_sub.location = (-300, -100)
-    node_group.links.new(endpoint2_math.outputs[0], halflen_sub.inputs[0])
-    node_group.links.new(endpoint1_math.outputs[0], halflen_sub.inputs[1])
+    mdot_sub = node_group.nodes.new('ShaderNodeMath')
+    mdot_sub.operation = 'SUBTRACT'
+    mdot_sub.location = (-800, -1300)
+    mdot_sub.inputs[1].default_value = mdot_data_min
+    node_group.links.new(mdot_unnorm.outputs[0], mdot_sub.inputs[0])
 
-    halflen_math = node_group.nodes.new('ShaderNodeMath')
-    halflen_math.operation = 'MULTIPLY'
-    halflen_math.inputs[1].default_value = 0.5
-    halflen_math.location = (-100, -100)
-    node_group.links.new(halflen_sub.outputs[0], halflen_math.inputs[0])
+    mdot_div = node_group.nodes.new('ShaderNodeMath')  # activity signal, 0-1
+    mdot_div.operation = 'DIVIDE'
+    mdot_div.use_clamp = True
+    mdot_div.location = (-600, -1300)
+    mdot_div.inputs[1].default_value = (mdot_data_max - mdot_data_min) if (mdot_data_max - mdot_data_min) != 0 else 1.0
+    node_group.links.new(mdot_sub.outputs[0], mdot_div.inputs[0])
 
-    translation_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
-    translation_combine.location = (100, 200)
-    node_group.links.new(midpoint_math.outputs[0], translation_combine.inputs[0])
+    visible_count_math = node_group.nodes.new('ShaderNodeMath')  # activity * rate * n_particles
+    visible_count_math.operation = 'MULTIPLY'
+    visible_count_math.location = (-400, -1300)
+    visible_count_math.inputs[1].default_value = float(n_particles)
+    node_group.links.new(mdot_div.outputs[0], visible_count_math.inputs[0])
 
-    # Uniform Y/Z thickness (X is the tube's own half-length, computed above).
-    thickness_math = node_group.nodes.new('ShaderNodeMath')
-    thickness_math.operation = 'MULTIPLY'
-    thickness_math.location = (100, -300)
-    thickness_math.inputs[0].default_value = base_mesh_radius
-    thickness_math.inputs[1].default_value = thickness
-    if thickness_source_obj is not None and binary_scale_source_obj is not None:
-        dr2 = thickness_math.inputs[1].driver_add("default_value").driver
-        var_thick = dr2.variables.new()
-        var_thick.name = "thickness"
-        var_thick.targets[0].id = thickness_source_obj
-        var_thick.targets[0].data_path = "massTransferThickness"
-        var_scale2 = dr2.variables.new()
-        var_scale2.name = "scale"
-        var_scale2.targets[0].id = binary_scale_source_obj
-        var_scale2.targets[0].data_path = "binaryScale"
-        dr2.expression = "thickness * scale"
+    rate_math = node_group.nodes.new('ShaderNodeMath')
+    rate_math.operation = 'MULTIPLY'
+    rate_math.location = (-600, -1500)
+    rate_math.inputs[0].default_value = 1.0
+    rate_math.inputs[1].default_value = 1.0
+    if rate_source_obj is not None:
+        dr_rate = rate_math.inputs[1].driver_add("default_value").driver
+        var_rate = dr_rate.variables.new()
+        var_rate.name = "rate"
+        var_rate.targets[0].id_type = 'OBJECT'
+        var_rate.targets[0].id = rate_source_obj
+        var_rate.targets[0].data_path = "massTransferParticleRate"
+        dr_rate.expression = "rate"
+    node_group.links.new(visible_count_math.outputs[0], rate_math.inputs[0])
 
-    scale_combine = node_group.nodes.new('ShaderNodeCombineXYZ')
-    scale_combine.location = (300, -100)
-    node_group.links.new(halflen_math.outputs[0], scale_combine.inputs[0])
-    node_group.links.new(thickness_math.outputs[0], scale_combine.inputs[1])
-    node_group.links.new(thickness_math.outputs[0], scale_combine.inputs[2])
+    index_compare = node_group.nodes.new('FunctionNodeCompare')
+    index_compare.data_type = 'FLOAT'
+    index_compare.operation = 'GREATER_EQUAL'
+    index_compare.location = (-200, -1100)
+    node_group.links.new(index_node.outputs[0], index_compare.inputs[0])
+    node_group.links.new(rate_math.outputs[0], index_compare.inputs[1])
 
-    transform_node = node_group.nodes.new('GeometryNodeTransform')
-    transform_node.location = (600, 0)
-    node_group.links.new(input_node.outputs[0], transform_node.inputs[0])
-    node_group.links.new(translation_combine.outputs[0], transform_node.inputs["Translation"])
-    node_group.links.new(scale_combine.outputs[0], transform_node.inputs["Scale"])
+    # Hard mdot gate (Ben: "there needs to be a whole stream of particles.
+    # First of ... let's say you get a stream of particles only when mdot
+    # is larger than 10^-7 (Msun/yr)") - a HARD cutoff, separate from the
+    # continuous rate/activity-based visible_count above: below this
+    # threshold ALL particles are deleted regardless of
+    # massTransferParticleRate, not just faded down toward (but never
+    # quite reaching) zero. mdot_unnorm is already log10(Mdot [Msun/yr])
+    # (same quantity/units as the raw log_abs_mdot column), so the
+    # threshold property is expressed the same way, not as a linear
+    # ~1e-7-scale value.
+    mdot_threshold_compare = node_group.nodes.new('FunctionNodeCompare')
+    mdot_threshold_compare.data_type = 'FLOAT'
+    mdot_threshold_compare.operation = 'LESS_THAN'
+    mdot_threshold_compare.location = (-200, -1300)
+    mdot_threshold_compare.inputs[1].default_value = -7.0
+    if rate_source_obj is not None:
+        dr_thresh = mdot_threshold_compare.inputs[1].driver_add("default_value").driver
+        var_thresh = dr_thresh.variables.new()
+        var_thresh.name = "threshold"
+        var_thresh.targets[0].id_type = 'OBJECT'
+        var_thresh.targets[0].id = rate_source_obj
+        var_thresh.targets[0].data_path = "massTransferMdotThreshold"
+        dr_thresh.expression = "threshold"
+    node_group.links.new(mdot_unnorm.outputs[0], mdot_threshold_compare.inputs[0])
 
-    # --- Mdot-driven opacity ---
-    mdot_raw = _sample_scalar_texture(node_group, frame_vec, mdot_texture_path, -900, -600)
-    mdot_math = node_group.nodes.new('ShaderNodeMath')  # reconstruct signed log_abs_mdot(t)
-    mdot_math.operation = 'MULTIPLY'
-    mdot_math.location = (-700, -600)
-    mdot_math.inputs[1].default_value = mdot_texture_max_value
-    node_group.links.new(mdot_raw, mdot_math.inputs[0])
+    delete_or = node_group.nodes.new('FunctionNodeBooleanMath')
+    delete_or.operation = 'OR'
+    delete_or.location = (0, -1000)
+    node_group.links.new(alive_compare.outputs[0], delete_or.inputs[0])
+    node_group.links.new(index_compare.outputs[0], delete_or.inputs[1])
 
-    opacity_sub = node_group.nodes.new('ShaderNodeMath')
-    opacity_sub.operation = 'SUBTRACT'
-    opacity_sub.location = (-500, -600)
-    opacity_sub.inputs[1].default_value = mdot_data_min
-    node_group.links.new(mdot_math.outputs[0], opacity_sub.inputs[0])
+    delete_or_mdot_gate = node_group.nodes.new('FunctionNodeBooleanMath')
+    delete_or_mdot_gate.operation = 'OR'
+    delete_or_mdot_gate.location = (200, -1000)
+    node_group.links.new(delete_or.outputs[0], delete_or_mdot_gate.inputs[0])
+    node_group.links.new(mdot_threshold_compare.outputs[0], delete_or_mdot_gate.inputs[1])
 
-    opacity_div = node_group.nodes.new('ShaderNodeMath')
-    opacity_div.operation = 'DIVIDE'
-    opacity_div.use_clamp = True
-    opacity_div.location = (-300, -600)
-    opacity_div.inputs[1].default_value = (mdot_data_max - mdot_data_min) if (mdot_data_max - mdot_data_min) != 0 else 1.0
-    node_group.links.new(opacity_sub.outputs[0], opacity_div.inputs[0])
+    delete_node = node_group.nodes.new('GeometryNodeDeleteGeometry')
+    delete_node.domain = 'POINT'
+    delete_node.location = (600, -300)
+    node_group.links.new(set_position_node.outputs[0], delete_node.inputs[0])
+    node_group.links.new(delete_or_mdot_gate.outputs[0], delete_node.inputs['Selection'])
 
-    fac_math = node_group.nodes.new('ShaderNodeMath')  # Fac = 1 - opacity_signal
-    fac_math.operation = 'SUBTRACT'
-    fac_math.use_clamp = True
-    fac_math.inputs[0].default_value = 1.0
-    fac_math.location = (-100, -600)
-    node_group.links.new(opacity_div.outputs[0], fac_math.inputs[1])
+    # --- Instance a small sphere on every surviving point ---
+    sphere_node = node_group.nodes.new('GeometryNodeMeshUVSphere')
+    sphere_node.location = (600, 400)
+    sphere_node.inputs['Segments'].default_value = 8
+    sphere_node.inputs['Rings'].default_value = 6
+    sphere_node.inputs['Radius'].default_value = particle_radius * base_mesh_radius
+    if binary_scale_source_obj is not None:
+        add_binary_scale_driver(sphere_node.inputs['Radius'], particle_radius * base_mesh_radius, binary_scale_source_obj)
 
-    store_node = node_group.nodes.new('GeometryNodeStoreNamedAttribute')
-    store_node.location = (900, 0)
-    store_node.data_type = 'FLOAT'
-    store_node.domain = 'POINT'
-    store_node.inputs[2].default_value = "StreamOpacity"
-    node_group.links.new(transform_node.outputs[0], store_node.inputs[0])
-    node_group.links.new(fac_math.outputs[0], store_node.inputs[3])
+    instance_node = node_group.nodes.new('GeometryNodeInstanceOnPoints')
+    instance_node.location = (1000, 0)
+    node_group.links.new(delete_node.outputs[0], instance_node.inputs['Points'])
+    node_group.links.new(sphere_node.outputs[0], instance_node.inputs['Instance'])
 
-    node_group.links.new(store_node.outputs[0], output_node.inputs[0])
+    # Instance on Points' output is INSTANCE data, not a real mesh - Object.
+    # to_mesh() (used by every headless test/driver-tag script in this
+    # project) does not realize instances on its own, so without this the
+    # evaluated object silently reports 0 vertices no matter what upstream
+    # logic does (found by forcing the delete node's Selection to a
+    # constant False and still seeing 0 verts - i.e. nothing upstream of
+    # this was actually at fault).
+    realize_node = node_group.nodes.new('GeometryNodeRealizeInstances')
+    realize_node.location = (1300, 0)
+    node_group.links.new(instance_node.outputs[0], realize_node.inputs[0])
 
-# ######################################################
-# Simple fixed-color translucent shell material for the mass-transfer
-# stream, with per-frame opacity read from the "StreamOpacity" attribute
-# add_geo_nodes_mass_transfer_stream stores (not a driver - see its
-# docstring for why: drivers cannot sample an animated image texture).
-# ######################################################
-def create_material_mass_transfer_stream(name, color=(0.75, 0.92, 1.0, 1.0), strength=4.0):
+    node_group.links.new(realize_node.outputs[0], output_node.inputs[0])
+
+
+def create_material_particle_pool(name, color=(1.0, 0.85, 0.5, 1.0), strength=5.0):
+    '''Plain flat emissive material for the mass-transfer particle pool -
+    no per-frame opacity attribute is needed here: a particle's
+    visibility (dead/culled) is already handled by
+    add_geo_nodes_particle_pool deleting the point outright, so there's
+    nothing left for a material-level Fac to fade.'''
     mat = bpy.data.materials.new(name)
-    mat.blend_method = 'BLEND'
     mat.use_nodes = True
-    mat.show_transparent_back = False
     nodes = mat.node_tree.nodes
     nodes.clear()
     links = mat.node_tree.links
 
-    node_attr = nodes.new(type='ShaderNodeAttribute')
-    node_attr.attribute_name = "StreamOpacity"
-    node_attr.location = -400, 150
-
     node_emission = nodes.new(type='ShaderNodeEmission')
     node_emission.inputs[0].default_value = color
     node_emission.inputs[1].default_value = strength
-    node_emission.location = -100, 150
-
-    node_trans = nodes.new(type='ShaderNodeBsdfTransparent')
-    node_trans.location = -100, -50
-
-    node_mix = nodes.new(type='ShaderNodeMixShader')
-    node_mix.location = 200, 150
+    node_emission.location = -200, 0
 
     node_output = nodes.new(type='ShaderNodeOutputMaterial')
-    node_output.location = 400, 150
+    node_output.location = 100, 0
 
-    links.new(node_attr.outputs['Fac'], node_mix.inputs[0])
-    links.new(node_emission.outputs[0], node_mix.inputs[1])
-    links.new(node_trans.outputs[0], node_mix.inputs[2])
-    links.new(node_mix.outputs[0], node_output.inputs[0])
+    links.new(node_emission.outputs[0], node_output.inputs[0])
 
     return mat
 
@@ -1820,7 +3118,8 @@ def add_geo_nodes_rotation_arrow(obj, \
                     nr_of_files=498, z_margin=0.3, \
                     length_at_reference_max=2.5, thickness_frac=0.12, \
                     binary_scale_source_obj=None, base_mesh_radius=1.0, \
-                    arrow_scale_source_obj=None):
+                    arrow_scale_source_obj=None, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
     '''Positions a make_rotation_arrow_mesh (rest length 1.0, along local
     +Z) just above a star's own CURRENT surface, pointing straight up
     (+Z - see that function's docstring for why: MESA's 1D rotation model
@@ -1910,30 +3209,45 @@ def add_geo_nodes_rotation_arrow(obj, \
     node_group.links.new(frame_input_vector_node.outputs[0], scale_frame_vector_node.inputs[0])
     frame_vec = scale_frame_vector_node.outputs[0]
 
-    # --- X: orbital offset (0 if standalone, no distance texture) ---
+    # --- X: orbital offset (0 if standalone, no distance texture) - now
+    # via the shared Mass/Rsun/LogR switch (Ben: "of course the spatial
+    # scale of all elements in the binary system should scale with the
+    # set Radial Scale"). ---
     x_socket = None
     if distance_texture_path is not None:
         dist_raw = _sample_scalar_texture(node_group, frame_vec, distance_texture_path, -900, 300)
-        x_math = node_group.nodes.new('ShaderNodeMath')
-        x_math.operation = 'MULTIPLY'
-        x_math.location = (-700, 300)
-        x_math.inputs[1].default_value = distance_sign * distance_texture_max_value * base_mesh_radius
-        if binary_scale_source_obj is not None:
-            add_binary_scale_driver(x_math.inputs[1], distance_texture_max_value * base_mesh_radius, \
-                                     binary_scale_source_obj, sign=distance_sign)
-        node_group.links.new(dist_raw, x_math.inputs[0])
-        x_socket = x_math.outputs[0]
+        raw_x_rsun_math = node_group.nodes.new('ShaderNodeMath')
+        raw_x_rsun_math.operation = 'MULTIPLY'
+        raw_x_rsun_math.location = (-700, 300)
+        raw_x_rsun_math.inputs[1].default_value = distance_texture_max_value
+        node_group.links.new(dist_raw, raw_x_rsun_math.inputs[0])
+        x_switch = add_radial_scale_switch(
+            node_group, raw_x_rsun_math.outputs[0],
+            binary_scale_source_obj=binary_scale_source_obj,
+            radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+            sign=distance_sign, base_mesh_radius=base_mesh_radius, signed_position=False,
+            log_radius_offset=log_radius_offset, location=(-500, 300),
+        )
+        x_socket = x_switch.outputs[0]
 
-    # --- Z: current stellar radius + fixed margin above the surface ---
+    # --- Z: current stellar radius (switched) + fixed VISUAL margin above
+    # the surface (z_margin_math below, untouched by radial scale mode -
+    # same "visual-only knob" reasoning as thickness/height_scale
+    # elsewhere - added AFTER switching so the arrow keeps a small,
+    # constant-looking gap above the star's surface regardless of mode). ---
     radius_raw = _sample_scalar_texture(node_group, frame_vec, radius_texture_path, -900, 0)
-    radius_math = node_group.nodes.new('ShaderNodeMath')
-    radius_math.operation = 'MULTIPLY'
-    radius_math.location = (-700, 0)
-    radius_math.inputs[1].default_value = radius_texture_max_value * base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(radius_math.inputs[1], radius_texture_max_value * base_mesh_radius, \
-                                 binary_scale_source_obj)
-    node_group.links.new(radius_raw, radius_math.inputs[0])
+    raw_radius_rsun_math = node_group.nodes.new('ShaderNodeMath')
+    raw_radius_rsun_math.operation = 'MULTIPLY'
+    raw_radius_rsun_math.location = (-700, 0)
+    raw_radius_rsun_math.inputs[1].default_value = radius_texture_max_value
+    node_group.links.new(radius_raw, raw_radius_rsun_math.inputs[0])
+    radius_math = add_radial_scale_switch(
+        node_group, raw_radius_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+        log_radius_offset=log_radius_offset, location=(-500, 0),
+    )
 
     z_margin_math = node_group.nodes.new('ShaderNodeMath')
     z_margin_math.operation = 'MULTIPLY'
@@ -2088,7 +3402,8 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
                     separation_texture_path, separation_texture_max_value, \
                     r1_texture_path=None, r1_texture_max_value=1.0, \
                     nr_of_files=498, height_scale=0.3, z_offset=2.0, \
-                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
     '''Prototype (Ben: "reproduce the 3d plotted full roche potential in
     Blender", "clamp the peaks so they are not the most extreme points
     anymore" -> gravitational softening, see roche_lobe.py): deforms the
@@ -2278,12 +3593,24 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
     sep_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
     sep_sep_xyz.location = (-600, -900)
 
-    xy_scale_math = node_group.nodes.new("ShaderNodeMath")
-    xy_scale_math.operation = "MULTIPLY"
-    xy_scale_math.location = (-400, -900)
-    xy_scale_math.inputs[1].default_value = separation_texture_max_value * base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(xy_scale_math.inputs[1], separation_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+    # Reconstruct raw physical Rsun separation, then run through the
+    # shared Mass/Rsun/LogR switch (Ben: "of course the spatial scale of
+    # all elements in the binary system should scale with the set Radial
+    # Scale") - the landscape's XY footprint is a genuine Rsun-valued
+    # spatial extent, unlike height_scale/z_offset below (Phi has no
+    # physical Rsun unit - those stay purely visual knobs, untouched).
+    raw_sep_rsun_math = node_group.nodes.new("ShaderNodeMath")
+    raw_sep_rsun_math.operation = "MULTIPLY"
+    raw_sep_rsun_math.location = (-400, -900)
+    raw_sep_rsun_math.inputs[1].default_value = separation_texture_max_value
+
+    xy_scale_math = add_radial_scale_switch(
+        node_group, raw_sep_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+        log_radius_offset=log_radius_offset, location=(-200, -900),
+    )
 
     xy_scale_vec = node_group.nodes.new('ShaderNodeVectorMath')
     xy_scale_vec.operation = 'SCALE'
@@ -2326,12 +3653,18 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
         r1_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
         r1_sep_xyz.location = (-600, -1100)
 
-        r1_scale_math = node_group.nodes.new("ShaderNodeMath")
-        r1_scale_math.operation = "MULTIPLY"
-        r1_scale_math.location = (-400, -1100)
-        r1_scale_math.inputs[1].default_value = r1_texture_max_value * base_mesh_radius
-        if binary_scale_source_obj is not None:
-            add_binary_scale_driver(r1_scale_math.inputs[1], r1_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+        raw_r1_rsun_math = node_group.nodes.new("ShaderNodeMath")
+        raw_r1_rsun_math.operation = "MULTIPLY"
+        raw_r1_rsun_math.location = (-400, -1100)
+        raw_r1_rsun_math.inputs[1].default_value = r1_texture_max_value
+
+        r1_scale_math = add_radial_scale_switch(
+            node_group, raw_r1_rsun_math.outputs[0],
+            binary_scale_source_obj=binary_scale_source_obj,
+            radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+            sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+            log_radius_offset=log_radius_offset, location=(-200, -1100),
+        )
 
         xy_sep_xyz = node_group.nodes.new("ShaderNodeSeparateXYZ")
         xy_sep_xyz.location = (-200, -1000)
@@ -2374,7 +3707,7 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
     links.new(scale_frame_vector_node.outputs[0], sep_texture_node.inputs[1])
     links.new(sep_image_input.outputs[0], sep_texture_node.inputs[0])
     links.new(sep_texture_node.outputs[0], sep_sep_xyz.inputs[0])
-    links.new(sep_sep_xyz.outputs[0], xy_scale_math.inputs[0])
+    links.new(sep_sep_xyz.outputs[0], raw_sep_rsun_math.inputs[0])
     links.new(xy_scale_math.outputs[0], xy_scale_vec.inputs[3])
     links.new(pos_node.outputs[0], xy_scale_vec.inputs[0])
 
@@ -2382,7 +3715,7 @@ def add_geo_nodes_potential_surface(obj, height_texture_path, height_texture_max
         links.new(r1_image_input.outputs[0], r1_texture_node.inputs['Image'])
         links.new(scale_frame_vector_node.outputs[0], r1_texture_node.inputs['Vector'])
         links.new(r1_texture_node.outputs['Color'], r1_sep_xyz.inputs[0])
-        links.new(r1_sep_xyz.outputs['X'], r1_scale_math.inputs[0])
+        links.new(r1_sep_xyz.outputs['X'], raw_r1_rsun_math.inputs[0])
 
         links.new(xy_scale_vec.outputs[0], xy_sep_xyz.inputs[0])
         links.new(xy_sep_xyz.outputs['X'], x_shifted.inputs[0])
@@ -2532,7 +3865,8 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
                     height_texture_path, height_texture_max_value, \
                     r1_texture_path, r1_texture_max_value, \
                     nr_of_files=498, height_scale=0.3, z_offset=2.0, \
-                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
     '''Deforms make_equipotential_ring_mesh's bare closed loop into the L2 or
     L3 "outer" equipotential ring (see
     DataPrepTulips3D.roche_lobe.equipotential_boundary_xy) - a closed contour
@@ -2666,20 +4000,28 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
     x_shifted.operation = 'SUBTRACT'
     x_shifted.location = (-200, -450)
 
-    # --- Rsun -> Blender units (binaryScale-driven), then combine with Z ---
-    xy_units_math = node_group.nodes.new('ShaderNodeMath')
-    xy_units_math.operation = 'MULTIPLY'
-    xy_units_math.location = (0, -450)
-    xy_units_math.inputs[1].default_value = base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(xy_units_math.inputs[1], base_mesh_radius, binary_scale_source_obj)
+    # --- Rsun -> Blender units, now via the shared Mass/Rsun/LogR switch
+    # (Ben: "of course the spatial scale of all elements in the binary
+    # system should scale with the set Radial Scale") instead of a plain
+    # linear binaryScale-driven multiply. x_shifted/y_unnorm are genuinely
+    # signed (a closed ring surrounding both stars spans both +/- X and
+    # +/- Y), so signed_position=True (a "symlog" transform under LOGR,
+    # preserving which side of the CM/axis each point is on). ---
+    xy_units_math = add_radial_scale_switch(
+        node_group, x_shifted.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=True,
+        log_radius_offset=log_radius_offset, location=(0, -450),
+    )
 
-    y_units_math = node_group.nodes.new('ShaderNodeMath')
-    y_units_math.operation = 'MULTIPLY'
-    y_units_math.location = (0, -600)
-    y_units_math.inputs[1].default_value = base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(y_units_math.inputs[1], base_mesh_radius, binary_scale_source_obj)
+    y_units_math = add_radial_scale_switch(
+        node_group, y_unnorm.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=True,
+        log_radius_offset=log_radius_offset, location=(0, -600),
+    )
 
     # --- Height (constant per frame - the whole point of an equipotential -
     # same formula as add_geo_nodes_z_lift/add_geo_nodes_potential_surface) ---
@@ -2743,9 +4085,11 @@ def add_geo_nodes_equipotential_ring(obj, ring_texture_path, ring_x_max_value, r
 
     links.new(x_unnorm.outputs[0], x_shifted.inputs[0])
     links.new(r1_scale_math.outputs[0], x_shifted.inputs[1])
-
-    links.new(x_shifted.outputs[0], xy_units_math.inputs[0])
-    links.new(y_unnorm.outputs[0], y_units_math.inputs[0])
+    # xy_units_math/y_units_math are now add_radial_scale_switch's own
+    # returned switch nodes, which already wire x_shifted.outputs[0]/
+    # y_unnorm.outputs[0] internally as their raw_rsun_socket input - no
+    # separate link needed (or valid: a switch node's inputs[0] is its
+    # Index socket, not a data passthrough).
 
     links.new(height_image_input.outputs[0], height_texture_node.inputs['Image'])
     links.new(scale_frame_vector_node.outputs[0], height_texture_node.inputs['Vector'])
@@ -2958,13 +4302,24 @@ def create_material_profile(name, profile_color_attr_name="ProfileColorAttribute
 # (previously a material update - see create_material_profile's docstring
 # for why the actual image now lives in geometry nodes instead)
 # ######################################################
-def update_geo_nodes_profile_color(obj, data_texture_path):
+def update_geo_nodes_profile_color(obj, data_texture_path, is_chem=False):
     '''Swaps which baked image sequence add_geo_nodes_profile's profile-color
     chain samples from (e.g. when the sidebar's profile-label dropdown
     changes from "chem" to "logT"), by finding the "Profile Color Image"
     GeometryNodeInputImage node inside obj's Nodes modifier and reloading it
     with a new image. Returns True on success, False if the node/file wasn't
-    found (mirrors the old update_material_profile's return convention).'''
+    found (mirrors the old update_material_profile's return convention).
+
+    Also sets the "Profile U/V Chem Switch" nodes' Switch input directly
+    (is_chem) rather than relying on a driver - see add_geo_nodes_profile's
+    own comment on why: a SCRIPTED driver with no input variables (reading
+    obj.mesaProfileEnum via an opaque Python global lookup) gives Blender's
+    depsgraph no dependency edge to know it needs re-evaluating when the
+    dropdown changes, so in real interactive use it just froze at whatever
+    it evaluated to at build time - only my own test's manual
+    update_tag()+depsgraph.update() masked this. Setting default_value here
+    directly, every time the dropdown changes, is deterministic and doesn't
+    depend on Blender's driver re-evaluation timing at all.'''
     if not os.path.isfile(data_texture_path):
         return False
     for mod in obj.modifiers:
@@ -2974,6 +4329,10 @@ def update_geo_nodes_profile_color(obj, data_texture_path):
                 img = load_texture(data_texture_path)
                 img.source = 'SEQUENCE'
                 node.image = img
+                for switch_name in ("Profile U Chem Switch", "Profile V Chem Switch"):
+                    switch_node = mod.node_group.nodes.get(switch_name)
+                    if switch_node is not None:
+                        switch_node.inputs['Switch'].default_value = is_chem
                 return True
     return False
 # ######################################################
@@ -3440,6 +4799,13 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
     add_geo_nodes_profile's own nr_of_files, see [[tulips3d-binary-bugs]]).'''
     extra_lines = extra_lines or []
 
+    # Found via code review, not a user report: unlike every mesh/curve
+    # object this addon creates via tulips3dGeometrySimple's own helpers,
+    # this one never had a delete-existing-object-by-name guard, so
+    # rebuilding a binary/pie a second time in the same session left the
+    # previous frame display behind as a stale "..._frame_display.001"
+    # duplicate (same class of bug as [[tulips3d-stale-object-duplicate-bug]]).
+    tulips3dGeometrySimple.delete_existing_object(name)
     mesh = bpy.data.meshes.new(name + "_mesh")
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
@@ -3641,7 +5007,18 @@ def create_text_display_material(name):
 def create_star_label(name, text, radius_texture_path, radius_texture_max_value, \
                     distance_texture_path, distance_texture_max_value, distance_sign, \
                     nr_of_files=498, text_size=1.0, text_scale=0.3, z_margin=0.3, x_offset=0.0, \
-                    binary_scale_source_obj=None, base_mesh_radius=1.0):
+                    binary_scale_source_obj=None, base_mesh_radius=1.0, \
+                    radial_scale_mode_source_obj=None, log_radius_offset=3.0):
+    # Same missing-guard bug as create_frame_index_display just above -
+    # found via code review, not a user report. Must run BEFORE
+    # load_texture below: delete_existing_object also purges any 0-user
+    # Image datablock, and a freshly-loaded image has 0 users until it's
+    # actually assigned to a node a few lines down - calling this after
+    # loading would immediately purge img_radius/img_dist themselves,
+    # leaving dangling StructRNA references (confirmed directly: caused a
+    # real "ReferenceError: StructRNA of type Image has been removed"
+    # later in this same function when tried in the wrong order).
+    tulips3dGeometrySimple.delete_existing_object(name)
     img_radius = load_texture(radius_texture_path)
     img_dist = load_texture(distance_texture_path)
 
@@ -3727,13 +5104,18 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
     sep_dist = nodes.new("ShaderNodeSeparateXYZ")
     sep_dist.location = (-600, -300)
 
-    scale_dist_math = nodes.new("ShaderNodeMath")
-    scale_dist_math.operation = "MULTIPLY"
-    scale_dist_math.location = (-400, -300)
-    scale_dist_math.inputs[1].default_value = distance_sign * distance_texture_max_value * base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(scale_dist_math.inputs[1], distance_texture_max_value * base_mesh_radius, \
-                    binary_scale_source_obj, sign=distance_sign)
+    raw_dist_rsun_math = nodes.new("ShaderNodeMath")
+    raw_dist_rsun_math.operation = "MULTIPLY"
+    raw_dist_rsun_math.location = (-400, -300)
+    raw_dist_rsun_math.inputs[1].default_value = distance_texture_max_value
+
+    scale_dist_math = add_radial_scale_switch(
+        node_group, raw_dist_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=distance_sign, base_mesh_radius=base_mesh_radius, signed_position=False,
+        log_radius_offset=log_radius_offset, location=(-200, -300),
+    )
 
     # A small, fixed sideways nudge on top of the star's own X position
     # (Ben: "shift the M1 and M2 labels slightly to the right such that
@@ -3768,12 +5150,18 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
     sep_radius = nodes.new("ShaderNodeSeparateXYZ")
     sep_radius.location = (-600, -550)
 
-    scale_radius_math = nodes.new("ShaderNodeMath")
-    scale_radius_math.operation = "MULTIPLY"
-    scale_radius_math.location = (-400, -550)
-    scale_radius_math.inputs[1].default_value = radius_texture_max_value * base_mesh_radius
-    if binary_scale_source_obj is not None:
-        add_binary_scale_driver(scale_radius_math.inputs[1], radius_texture_max_value * base_mesh_radius, binary_scale_source_obj)
+    raw_radius_rsun_math = nodes.new("ShaderNodeMath")
+    raw_radius_rsun_math.operation = "MULTIPLY"
+    raw_radius_rsun_math.location = (-400, -550)
+    raw_radius_rsun_math.inputs[1].default_value = radius_texture_max_value
+
+    scale_radius_math = add_radial_scale_switch(
+        node_group, raw_radius_rsun_math.outputs[0],
+        binary_scale_source_obj=binary_scale_source_obj,
+        radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+        sign=1.0, base_mesh_radius=base_mesh_radius, signed_position=False,
+        log_radius_offset=log_radius_offset, location=(-200, -550),
+    )
 
     z_margin_math = nodes.new('ShaderNodeMath')
     z_margin_math.operation = 'MULTIPLY'
@@ -3834,12 +5222,12 @@ def create_star_label(name, text, radius_texture_path, radius_texture_max_value,
     links.new(scale_frame_vector_node.outputs[0], dist_texture_node.inputs[1])
     links.new(dist_image_input.outputs[0], dist_texture_node.inputs[0])
     links.new(dist_texture_node.outputs[0], sep_dist.inputs[0])
-    links.new(sep_dist.outputs[0], scale_dist_math.inputs[0])
+    links.new(sep_dist.outputs[0], raw_dist_rsun_math.inputs[0])
 
     links.new(scale_frame_vector_node.outputs[0], radius_texture_node.inputs[1])
     links.new(radius_image_input.outputs[0], radius_texture_node.inputs[0])
     links.new(radius_texture_node.outputs[0], sep_radius.inputs[0])
-    links.new(sep_radius.outputs[0], scale_radius_math.inputs[0])
+    links.new(sep_radius.outputs[0], raw_radius_rsun_math.inputs[0])
 
     links.new(scale_radius_math.outputs[0], z_total.inputs[0])
     links.new(z_margin_math.outputs[0], z_total.inputs[1])

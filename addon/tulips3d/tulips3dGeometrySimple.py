@@ -14,16 +14,34 @@ def delete_existing_object(ob_name):
     the old object instead of leaving it behind as a stale duplicate under a
     Blender-auto-suffixed name (ob_name.001, .002, ...) - which is exactly what
     used to happen for spheres (make_sphere/make_outside_star_pie), unlike the
-    pie-side meshes which already had this check.'''
+    pie-side meshes which already had this check.
+
+    Deletes via the pure data-API bpy.data.objects.remove(), NOT
+    bpy.ops.object.delete() (found via code review, not a user report): the
+    operator silently returns {'CANCELLED'} - and leaves the object
+    undeleted - for any object with hide_viewport=True, since
+    Object.select_set(True) is itself a silent no-op on a hidden object
+    (confirmed directly: ob.select_get() stays False right after calling
+    it), leaving context.selected_objects empty for the operator to act on.
+    This is now a real, reachable case: several objects this addon creates
+    (the Roche potential surface, Roche lobe droplets, equipotential rings)
+    have their own hide_viewport driven by a visibility-toggle property
+    that now defaults to OFF (see
+    [[tulips3d-roche-visibility-defaults-off]]) - rebuilding a binary a
+    second time in the same session used to silently leave every one of
+    those behind as a permanent, never-visible-again orphan. The data-API
+    call has no dependency on selection, visibility, or the current mode at
+    all, so it can't fail this way.'''
     if ob_name in bpy.data.objects:
         print("Deleting old object")
-        bpy.ops.object.select_all(action='DESELECT')
-        bpy.data.objects[ob_name].select_set(True)
-        bpy.ops.object.delete()
+        bpy.data.objects.remove(bpy.data.objects[ob_name], do_unlink=True)
 
         for block in bpy.data.meshes:
             if block.users == 0:
                 bpy.data.meshes.remove(block)
+        for block in bpy.data.curves:
+            if block.users == 0:
+                bpy.data.curves.remove(block)
         for block in bpy.data.materials:
             if block.users == 0:
                 bpy.data.materials.remove(block)
@@ -67,6 +85,17 @@ def make_star_and_rochelobe(ob_name, R, nr_R, nr_Th, \
     star_sphere = make_sphere(ob_name+"_star_sph", R)
     star_sphere.select_set(True)
     star_sphere["pie_type"] = "star_sph"
+    # Ben: "add Shade Smooth to the star(s)" - on the base mesh, not via
+    # bpy.ops.object.shade_smooth() (an operator with its own
+    # context/selection poll dependency, the exact class of bug already
+    # hit and fixed for the mass-transfer particle system - see
+    # [[tulips3d-mass-transfer-particle-autosetup]]). mesh.shade_smooth()
+    # is a pure data-API call with no such dependency, and setting it
+    # here (on the pre-modifier base mesh) is enough - verified directly
+    # that a plain Geometry Nodes Transform (this star's own modifier
+    # only scales/positions it) preserves the base mesh's own per-face
+    # use_smooth flag through to the evaluated/rendered result.
+    star_sphere.data.shade_smooth()
 
     print("** Making the roche lobe")
     RL_sphere = make_roche_lobe_curve(ob_name+"_rochelobe_sph", n_theta=rochelobe_n_theta, \
@@ -99,6 +128,13 @@ def make_star_pie(ob_name, R, nr_R, nr_Th, texture_path, \
     sphere = make_outside_star_pie(ob_name+"_outer_sph", R, bool_cut, texture_path, nr_R=nr_R)
     sphere.select_set(True)
     sphere["pie_type"] = "outer_sph"
+    # Ben: "add Shade Smooth to the star(s)" - see make_star_and_rochelobe's
+    # own comment for why mesh.shade_smooth() (pure data-API) instead of
+    # bpy.ops.object.shade_smooth(). Only the outer_sph (the actual star
+    # sphere) gets this - the "pie" wedge sides are a deliberate cutaway
+    # diagram of internal structure, not meant to look like a smooth
+    # sphere.
+    sphere.data.shade_smooth()
 
     print("** Making side 1!")
     pie1 = make_pie_side(ob_name+"_pie1", R, nr_R, nr_Th, verbose_timing=verbose_timing)
@@ -386,6 +422,101 @@ def make_equipotential_ring_mesh(ob_name, n_theta=48):
     return ob
 
 
+def make_particle_pool_mesh(ob_name, n_particles):
+    '''Bare point cloud (n_particles vertices, no edges/faces) for the
+    mass-transfer-stream particle pool (see
+    DataPrepTulips3D.mass_transfer_particles.bake_particle_pool). Same
+    "rest position doesn't matter, each vertex just needs its own INDEX"
+    pattern as make_equipotential_ring_mesh - here the index picks which
+    COLUMN of the baked (n_particles, n_local_steps+1, 4) trajectory image
+    this point samples (add_geo_nodes_particle_pool), not a ring angle.
+    add_geo_nodes_particle_pool itself instances a small sphere on each
+    point (via Instance on Points) and deletes points that are currently
+    dead (captured/escaped) or beyond the live mdot-scaled visible count -
+    so this bare mesh is never rendered directly.'''
+    delete_existing_object(ob_name)
+
+    verts = [(0., 0., 0.) for _ in range(n_particles)]
+
+    mesh = bpy.data.meshes.new(ob_name + "_mesh")
+    mesh.from_pydata(verts, [], [])
+    mesh.update()
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, mesh)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    return ob
+
+
+def make_donor_accretor_line(ob_name):
+    '''A real Blender Curve object with a genuine 2-point BEZIER spline -
+    Ben: "add ... a BezierCurve that is straight and has one endpoint
+    fixed on star1 and the other endpoint on star2 ... I want a bezier
+    curve, because I want to make it into a Force Field using Curve
+    Guide. That is not possible like this because the line is generated
+    by geometry nodes and has no vertices that make the start and end
+    point of the Curve Guide" - Curve Guide (like Follow Path and other
+    curve-consuming physics/constraints) reads the curve object's own
+    BASE spline/point data directly, never a Geometry Nodes modifier's
+    evaluated output - so (unlike every other object in this addon) this
+    one is positioned via ordinary property DRIVERS directly on
+    point.co/handle_left/handle_right instead, added separately by
+    generate_nodes.add_donor_accretor_line_drivers - this function only
+    builds the REST shape those drivers will immediately override.
+
+    Both points get handle_left_type/handle_right_type='FREE' (fully
+    manual) - Blender's other handle types (AUTO/VECTOR/ALIGNED) try to
+    auto-recompute handle positions from neighbouring geometry, which is
+    only guaranteed to happen through certain interactive edit-mode
+    operators, NOT automatically on every depsgraph evaluation just
+    because a driver changed point.co - FREE guarantees Blender never
+    overrides whatever handle positions the drivers compute. Rest
+    positions ((-1,0,0)/(1,0,0), handles collapsed onto their own point)
+    are placeholders only, immediately overridden once
+    add_donor_accretor_line_drivers's own drivers evaluate.'''
+    delete_existing_object(ob_name)
+
+    curve_data = bpy.data.curves.new(ob_name + "_curve", type='CURVE')
+    curve_data.dimensions = '3D'
+    # Ben, after the first driver fix: "when I make it into a force field
+    # and a curve guide, the min distance does not work and particles do
+    # not follow the curve." Root-caused via direct headless comparison
+    # against a hand-built replica curve: `use_path` defaults to False on
+    # a freshly-created Curve datablock, and a GUIDE force field's push
+    # DIRECTION is only correct (donor->accretor, along the curve) when
+    # `use_path=True` - verified directly (isolated Newtonian-particle
+    # sim, same curve data, only this flag flipped): with it False the
+    # particle accelerates in the WRONG (-X, away from the accretor)
+    # direction; with it True the same particle correctly progresses
+    # toward the accretor every frame. This has nothing to do with
+    # "Follow Path" curve animation (this object is never used that way)
+    # - it's simply a real prerequisite for Curve Guide's own path-
+    # sampling to behave correctly, undocumented in the UI.
+    curve_data.use_path = True
+
+    spline = curve_data.splines.new('BEZIER')
+    spline.bezier_points.add(1)  # splines.new already gives 1 point -> 2 total
+
+    for i, x in enumerate((-1.0, 1.0)):
+        p = spline.bezier_points[i]
+        p.handle_left_type = 'FREE'
+        p.handle_right_type = 'FREE'
+        p.co = (x, 0.0, 0.0)
+        p.handle_left = (x, 0.0, 0.0)
+        p.handle_right = (x, 0.0, 0.0)
+
+    bpy.ops.object.select_all(action='DESELECT')
+    ob = bpy.data.objects.new(ob_name, curve_data)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+
+    return ob
+
+
 def make_roche_lobe_curve(ob_name, n_theta=24, n_phi=24, x_sign=1.0, n_tube_sides=8):
     '''Builds the Roche lobe as a thin closed TUBE tracing just the
     equatorial (Z=0, i.e. orbital-plane) cross-section of the equipotential
@@ -577,62 +708,6 @@ def make_roche_lobe_mesh(ob_name, n_theta=24, n_phi=24):
 
 
 # ######################################################
-# Mass-transfer stream connecting the two stars (Ben: "make a connection
-# between the two stars ... that visualizes the mass transfer")
-# ######################################################
-def make_mass_transfer_stream_mesh(ob_name, n_segments=24, n_sides=16, r_min=0.15, r_max=0.45):
-    '''Builds a REST-shape tube along the local +X axis, from x=-1 to x=+1
-    (n_segments+1 rings, n_sides vertices per ring), open at both ends (no
-    end caps - it is meant to visually merge INTO each star's own opaque
-    surface once positioned there by the geometry-nodes deformation, not be
-    a standalone capped solid). Only the OVERALL length/position (per-frame,
-    from each star's own r1/r2 distance and Rmax radius) and OVERALL
-    thickness (a sidebar-adjustable uniform Y/Z scale, see
-    generate_nodes.add_geo_nodes_mass_transfer_stream) are driven at
-    runtime - the TAPER SHAPE itself (narrower in the middle, near the L1
-    "neck", wider where it blends into each star) is baked into this rest
-    mesh once here, via a simple parabolic profile
-    radius(u) = r_min + (r_max-r_min)*u**2 (u = the ring's own rest-X
-    position, so u=0 at the middle, u=+-1 at the two ends) - a stylized
-    stand-in for the pinch-at-L1 shape real accretion streams have (see
-    examples/eso1230a-1401415947.jpg for the reference look Ben pointed to),
-    not a physically-derived stream trajectory - that level of detail is
-    out of scope here ("you can ignore a possible disk ... only the
-    connecting mass flow").'''
-    delete_existing_object(ob_name)
-
-    verts = []
-    for i in range(n_segments + 1):
-        u = -1.0 + 2.0 * i / n_segments
-        radius = r_min + (r_max - r_min) * (u ** 2)
-        for j in range(n_sides):
-            angle = 2. * math.pi * j / n_sides
-            verts.append((u, radius * math.cos(angle), radius * math.sin(angle)))
-
-    def vidx(i, j):
-        return i * n_sides + (j % n_sides)
-
-    faces = []
-    for i in range(n_segments):
-        for j in range(n_sides):
-            faces.append((vidx(i, j), vidx(i, j+1), vidx(i+1, j+1), vidx(i+1, j)))
-
-    mesh = bpy.data.meshes.new(ob_name + "_mesh")
-    mesh.from_pydata(verts, [], faces)
-    mesh.update()
-
-    bpy.ops.object.select_all(action='DESELECT')
-    ob = bpy.data.objects.new(ob_name, mesh)
-    bpy.context.collection.objects.link(ob)
-    bpy.context.view_layer.objects.active = ob
-    ob.select_set(True)
-
-    bpy.ops.object.shade_smooth()
-
-    return ob
-
-
-# ######################################################
 # Rotation-rate arrow above a star (Ben: "visualise the rotation of the
 # stars by showing the rotation vector above them... make the arrow longer
 # if the rotation is faster")
@@ -642,11 +717,9 @@ def make_rotation_arrow_mesh(ob_name, shaft_radius=0.12, head_radius=0.28, \
     '''Builds a REST-shape arrow along the local +Z axis, from z=0 (base,
     positioned at the star's own surface by the geometry-nodes deformation)
     to z=1 (tip) - a plain cylinder shaft (0 to 1-head_length_frac) capped
-    by a cone head (1-head_length_frac to 1, tapering to a point). Unlike
-    make_mass_transfer_stream_mesh's tube (which is only ever stretched
-    along X, never the OTHER two axes, since it always spans between two
-    fixed endpoints), this arrow's rest length is exactly 1.0 so a plain
-    Transform Scale-Z directly encodes "how fast is this star rotating
+    by a cone head (1-head_length_frac to 1, tapering to a point). This
+    arrow's rest length is exactly 1.0 so a plain Transform Scale-Z
+    directly encodes "how fast is this star rotating
     right now" (see generate_nodes.add_geo_nodes_rotation_arrow) - Scale-X/
     Scale-Y instead set a fixed visual thickness, independent of that
     per-frame length.
