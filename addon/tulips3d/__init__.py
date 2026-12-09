@@ -46,6 +46,14 @@ bl_info = {
 
 BLENDER_STAR_SCALE = 10.
 
+# Mirrors DataPrepTulips3D.core_burning.BURN_STAGE_LABELS exactly (Ben:
+# "MESA tracks the core temperature and density and it plots this showing
+# which type of burning is happening (H, He, C and O)... could you add
+# this to the prepped data?") - duplicated here rather than imported,
+# since the addon deliberately has NO dependency on DataPrepTulips3D at
+# all (it only needs bpy/numpy - see tulips3d-dataprep-tutorial memory).
+CORE_BURNING_STAGE_LABELS = {0: "None", 1: "H", 2: "He", 3: "C", 4: "O"}
+
 # Ben: "let's try this mass transfer along a previous route [the funnel
 # tube]... for now remove the particles from the visualisation (leave
 # them in the code)." Keeps tulips3d_create_binary from building the
@@ -1296,8 +1304,13 @@ class tulips3d_create_binary(bpy.types.Operator):
                   "in prepped data - potential surface not created.")
 
         # Frame-number readout (+ age/radii/separation/mass-transfer), floating
-        # above the system, always facing camera. Both its position and text
-        # size are driven by binaryScale (binary_scale_source_obj=empty), so it
+        # above the system - Ben: "I want this one to not track the camera
+        # anymore, but simply position it about the singe star or binary
+        # system. It can be aimed in the y direction. Make sure it scales
+        # with the Scale settings and with the radius settings." Position,
+        # text size, AND its height above the system (now MAX(both stars'
+        # own current radius) + margin, not a fixed world-space height) are
+        # all driven by binaryScale (binary_scale_source_obj=empty), so it
         # grows/shrinks/moves with the rest of the system.
         extra_lines = []
 
@@ -1321,11 +1334,46 @@ class tulips3d_create_binary(bpy.types.Operator):
         add_line(data_t, "binary_separation", text_path1, "Sep: ", " Rsun", 1)
         add_line(data_t, "log_abs_mdot", text_path1, "Mdot: ", " (log Msun/yr)", 2)
 
+        # Core burning stage (Ben: "MESA tracks the core temperature and
+        # density and it plots this showing which type of burning is
+        # happening (H, He, C and O)... for example in the info panel
+        # show what M1 and M2 are burning at the time") - a CATEGORICAL
+        # value (DataPrepTulips3D.core_burning.classify_core_burning's own
+        # 0-4 integer code), not a plain number, so it's a separate
+        # category_lines entry rather than another add_line() call.
+        category_lines = []
+
+        def add_category_line(data_dict, data_key, path_base, label):
+            if data_key in data_dict:
+                category_lines.append({
+                    "label": label,
+                    "texture_path": os.path.join(path_base, data_dict[data_key]["filename"]),
+                    "texture_max_value": data_dict[data_key]["max_value"],
+                    "value_labels": CORE_BURNING_STAGE_LABELS,
+                })
+            else:
+                print(f"Warning: '{data_key}' not found in prepped data - frame display will skip its line.")
+
+        add_category_line(data_t, "core_burning_stage", text_path1, "M1 burning: ")
+        add_category_line(data_t2, "core_burning_stage", text_path2, "M2 burning: ")
+
+        # radius_info deliberately NOT passed any more - Ben: "It still
+        # moves around when I change the time index. Mostly up and down
+        # when the donor star also changes size... It might be located
+        # in the geometry nodes" (correct diagnosis - it's baked into
+        # this object's own Transform node inside its modifier, so
+        # unparenting it from the binary empty doesn't stop it). Falls
+        # back to create_frame_index_display's own plain-fixed-height
+        # behavior (just `location[2]`, no live tracking of anything) -
+        # same underlying mechanism as removing binaryScale-tracking
+        # just before this, for the same "makes animating difficult"
+        # reason.
         text_display = generate_nodes.create_frame_index_display(
-            empty.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 3),
-            binary_scale_source_obj=empty, extra_lines=extra_lines,
+            empty.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 2.0),
+            binary_scale_source_obj=empty, extra_lines=extra_lines, category_lines=category_lines,
             nr_of_files=d1.get(key.t_resolution, 498))
         text_display.parent = empty
+        generate_nodes.add_visibility_toggle_driver(text_display, empty, "showFrameDisplay")
 
         return {'FINISHED'}
 
@@ -1370,7 +1418,13 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
             nr_R = nr_R, \
             nr_Th = nr_Th, \
             texture_path="",\
-            phi_start = 0.0, phi_step=30.0/360*2*np.pi, \
+            # Ben: "rotate the pie that is made for a single star by 90
+            # degrees around the z axis. That way the inside of the star
+            # faces an observer on the y axis" - phi_start rotates the
+            # WHOLE pie assembly (make_star_pie's own empty.rotation_euler[2]
+            # = phi_start) around Z, same axis/units convention as phi_step
+            # right below.
+            phi_start = 90.0/360*2*np.pi, phi_step=30.0/360*2*np.pi, \
             verbose_timing=False,\
             )
 
@@ -1486,7 +1540,11 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
             print("Warning: 'omega_surf' not found in prepped data - "
                   "rotation arrow not created (rotation physics was probably off for this run).")
 
-        # Frame-number + age readout, floating above the star, always facing camera
+        # Frame-number + age readout, floating above the star - Ben: "I want
+        # this one to not track the camera anymore, but simply position it
+        # about the singe star or binary system. It can be aimed in the y
+        # direction. Make sure it scales with the Scale settings and with
+        # the radius settings."
         extra_lines = []
         if "age" in data_t:
             extra_lines.append({
@@ -1499,11 +1557,41 @@ class tulips3d_create_star_profile_pie(bpy.types.Operator):
         else:
             print("Warning: 'age' not found in prepped data - frame display will skip its line.")
 
+        # Core burning stage - see the binary operator's own equivalent
+        # block for the full explanation.
+        category_lines = []
+        if "core_burning_stage" in data_t:
+            category_lines.append({
+                "label": "Burning: ",
+                "texture_path": os.path.join(text_path, data_t["core_burning_stage"]["filename"]),
+                "texture_max_value": data_t["core_burning_stage"]["max_value"],
+                "value_labels": CORE_BURNING_STAGE_LABELS,
+            })
+        else:
+            print("Warning: 'core_burning_stage' not found in prepped data - frame display will skip its line.")
+
+        # radius_info deliberately NOT passed any more - see the binary
+        # operator's own equivalent comment for the full explanation
+        # (Ben: "It still moves around when I change the time index...
+        # It might be located in the geometry nodes").
         text_display = generate_nodes.create_frame_index_display(
-            ob.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 1.5),
-            extra_lines=extra_lines, binary_scale_source_obj=ob,
+            ob.name + "_frame_display", location=(0, 0, BLENDER_STAR_SCALE * 0.5),
+            extra_lines=extra_lines, category_lines=category_lines, binary_scale_source_obj=ob,
             nr_of_files=d.get(key.t_resolution, 498))
         text_display.parent = ob
+        # Ben: "the info panel does not face the y direction" for the star
+        # pie specifically (distinct from the binary's own "upside down"
+        # bug, fixed in create_frame_index_display itself) - root-caused to
+        # `ob` (the pie's root empty, this display's parent) now carrying
+        # its own Z rotation (phi_start, since "rotate the pie ... by 90
+        # degrees around the z axis"). A plain (no matrix_parent_inverse)
+        # parent assignment inherits that rotation on top of the display's
+        # own fixed local orientation, spinning it away from +Y by however
+        # much the pie itself is rotated. Counter-rotate here so the panel's
+        # ABSOLUTE world facing direction stays independent of the pie's own
+        # (purely cosmetic, cutaway-opening) orientation.
+        text_display.rotation_euler[2] = -ob.rotation_euler[2]
+        generate_nodes.add_visibility_toggle_driver(text_display, ob, "showFrameDisplay")
 
         return {'FINISHED'}
     # return {'CANCELLED'}
@@ -1842,6 +1930,11 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                     col.prop(context.object.parent, "rotationArrowThickness", text="Arrow Thickness")
                     col.prop(context.object.parent, "rotationArrowRelativeScale")
 
+                    col.separator(factor=1.0, type='LINE')
+                    col.label(text = "Labels")
+                    col.prop(context.object.parent, "showFrameDisplay")
+                    col.prop(context.object.parent, "frameDisplayScale")
+
             if 'pie_type' in context.object.keys() and context.object['pie_type'] == "master":
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Opening factor: ")
@@ -1896,9 +1989,14 @@ class SIDEBAR_PT_tulips3d_panel(bpy.types.Panel):
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Star options")
                 col.prop(binary_empty, "starEmissionStrength")
+                col.prop(binary_empty, "useTeffColoring")
+
+                col.separator(factor=1.0, type='LINE')
+                col.label(text = "Labels")
+                col.prop(binary_empty, "showFrameDisplay")
+                col.prop(binary_empty, "frameDisplayScale")
                 col.prop(binary_empty, "showStarLabels")
                 col.prop(binary_empty, "starLabelScale")
-                col.prop(binary_empty, "useTeffColoring")
 
                 col.separator(factor=1.0, type='LINE')
                 col.label(text = "Rotation")
@@ -2295,6 +2393,32 @@ def register():
         default=True,
     )
 
+    # Also lives on the shared "Binary" empty (or the single-star pie's own
+    # root empty). No update= callback needed:
+    # generate_nodes.add_visibility_toggle_driver puts a driver directly on
+    # the frame-index display's hide_viewport/hide_render reading this same
+    # property. Ben: "add a UI section in the sidebar called 'Labels' that
+    # gives options for this info panel (give the option to show/hide it)".
+    bpy.types.Object.showFrameDisplay = bpy.props.BoolProperty(
+        name="Show Info Panel",
+        description="Show or hide the floating Time Index / info text display",
+        default=True,
+    )
+
+    # Also lives on the shared "Binary" empty (or the single-star pie's own
+    # root empty). Multiplies on top of binaryScale rather than replacing it
+    # (both drive the same Size input in generate_nodes.
+    # create_frame_index_display) - same combined-driver pattern as
+    # starLabelScale next to binaryScale. Ben: "add a scale option in the
+    # sidebar to scale the info panel."
+    bpy.types.Object.frameDisplayScale = bpy.props.FloatProperty(
+        name="Info Panel Scale",
+        description="Size of the floating Time Index / info text display, relative to its default size (multiplies on top of Scale Binary)",
+        default=1.0,
+        min=0.0,
+        max=10.0,
+    )
+
     # Also lives on the shared "Binary" empty. Multiplies on top of
     # binaryScale rather than replacing it (both drive the same Transform
     # node's Scale in generate_nodes.create_star_label) - so the "M1"/"M2"
@@ -2461,6 +2585,10 @@ def unregister():
         del bpy.types.Object.showStarLabels
     if hasattr(bpy.types.Object, "starLabelScale"):
         del bpy.types.Object.starLabelScale
+    if hasattr(bpy.types.Object, "showFrameDisplay"):
+        del bpy.types.Object.showFrameDisplay
+    if hasattr(bpy.types.Object, "frameDisplayScale"):
+        del bpy.types.Object.frameDisplayScale
     if hasattr(bpy.types.Object, "useTeffColoring"):
         del bpy.types.Object.useTeffColoring
     if hasattr(bpy.types.Object, "timeIndex"):

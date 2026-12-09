@@ -4771,11 +4771,12 @@ DEFAULT_BINARY_SCALE = 0.01
 # "drive it from a node" philosophy as the rest of this addon. A Track To
 # constraint keeps it facing the camera.
 # ######################################################
-def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2.0, decimals=0,
-                                binary_scale_source_obj=None, extra_lines=None, nr_of_files=498):
+def create_frame_index_display(name, location=(0, 0, 0), size=2.0, decimals=0,
+                                binary_scale_source_obj=None, extra_lines=None, nr_of_files=498,
+                                radius_info=None, base_mesh_radius=1.0, radial_scale_mode_source_obj=None,
+                                category_lines=None):
     '''Creates a text object that always shows the current Time Index (plus
-    optionally more info lines below it), and always faces camera_obj (or the
-    scene's active camera if none given). Returns the created object.
+    optionally more info lines below it). Returns the created object.
 
     extra_lines: optional list of dicts, one per additional line of info shown
     below the Time Index, each sampled with the same time-index-driven UV as
@@ -4784,20 +4785,47 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
        "decimals": int (optional, default 2), "suffix": str (optional, default "")}
 
     binary_scale_source_obj: if given (the shared "Binary" empty, or the
-    star-pie's own root empty for a single-star display), the display's
-    position and text size get drivers reading its binaryScale property,
-    scaled proportionally from the location/size passed in here (assumed
-    calibrated for binaryScale == DEFAULT_BINARY_SCALE) - so the whole display
-    grows/shrinks and moves with the rest of the system instead of staying
-    fixed regardless of the "Scale Binary" setting. This same object is also
-    where the displayed Time Index and the extra_lines' sampling both read
-    their timeIndex from - see _add_time_index_driver.
+    star-pie's own root empty for a single-star display), this is the
+    object whose timeIndex/frameDisplayScale properties the display and
+    the extra_lines'/category_lines' sampling all read (see
+    _add_time_index_driver) - NOT a "scale with binaryScale" source any
+    more (Ben: "not have the info scale with the binary, that makes
+    animating difficult" - both the text size and the Z position used to
+    also track this same object's binaryScale, so keyframing "Scale
+    Binary" - e.g. a zoom effect - made the info panel shrink/grow right
+    along with it, hard to keep legible as an overlaid HUD-style readout).
+    Text size is now driven ONLY by frameDisplayScale; position (both the
+    margin and the radius_info conversion below) is permanently FROZEN at
+    DEFAULT_BINARY_SCALE (this file's own reference/"assumed calibrated"
+    scale point) instead of tracking the live value at all.
+
+    radius_info: optional list of (radius_texture_path, radius_texture_max_value)
+    tuples - one entry per star this display should stay clear of (one for a
+    single-star pie, both stars' for a binary). If given, the display's Z
+    position tracks MAX(these stars' own CURRENT radius) + location[2] (now a
+    MARGIN above that surface, not an absolute height) - same "stay above the
+    growing/shrinking surface" idea as create_star_label's own z_margin, so
+    the display doesn't end up buried inside an evolved, much larger star, or
+    floating oddly far above a small one - still tracks the star's own REAL
+    radius over TIME (timeIndex), just not the artist's own binaryScale
+    slider (see above). If None/empty (or a star's own radius data wasn't
+    available), falls back to the OLD behavior: location is used as a plain
+    fixed height, static regardless of any star's radius.
+
+    Ben: "I want this one to not track the camera anymore, but simply
+    position it about the singe star or binary system. It can be aimed in
+    the y direction." No more camera-tracking TRACK_TO constraint - a fixed
+    rotation (facing -Y, matching create_star_label's own M1/M2 labels) is
+    baked directly into the same Transform node used for position (see
+    that function's docstring for why a constraint isn't needed at all
+    once the rotation never changes).
 
     nr_of_files must match the actual t_resolution the extra_lines' textures
     were baked at (previously hardcoded to 499, silently wrong for any
     dataset baked at a different resolution - the same class of bug as
     add_geo_nodes_profile's own nr_of_files, see [[tulips3d-binary-bugs]]).'''
     extra_lines = extra_lines or []
+    radius_info = radius_info or []
 
     # Found via code review, not a user report: unlike every mesh/curve
     # object this addon creates via tulips3dGeometrySimple's own helpers,
@@ -4809,19 +4837,9 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
     mesh = bpy.data.meshes.new(name + "_mesh")
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
-    obj.location = location
-
-    if binary_scale_source_obj is not None:
-        for axis in (0, 1, 2):
-            if location[axis] == 0:
-                continue
-            dr = obj.driver_add("location", axis).driver
-            var = dr.variables.new()
-            var.name = "scale"
-            var.targets[0].id_type = 'OBJECT'
-            var.targets[0].id = binary_scale_source_obj
-            var.targets[0].data_path = "binaryScale"
-            dr.expression = f"{location[axis] / DEFAULT_BINARY_SCALE} * scale"
+    # Position (X/Y/Z) now lives entirely in the geometry-nodes Transform
+    # node below (same as create_star_label) so it can track the current
+    # radius - obj.location itself just stays at the origin.
 
     node_group = bpy.data.node_groups.new(name=name + "_NodeGroup", type='GeometryNodeTree')
     mod = obj.modifiers.new(name="mod_TextDisplay", type='NODES')
@@ -4893,6 +4911,43 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
             node_group, scale_math_node.outputs[0], line["label"], line.get("suffix", ""),
             line.get("decimals", 2), x=-1000, y=y))
 
+    # Category lines: same per-frame texture sampling as extra_lines above,
+    # but the baked value is a small INTEGER CODE (e.g. core_burning_stage's
+    # 0-4) rather than a continuous number - Ben: "for example in the info
+    # panel show what M1 and M2 are burning at the time". Each entry:
+    # {"label": str, "texture_path": str, "texture_max_value": float,
+    #  "value_labels": {int: str}} - value_labels maps the rounded code to
+    # its display string (e.g. {0: "None", 1: "H", 2: "He", 3: "C", 4: "O"}).
+    for line in (category_lines or []):
+        y -= 300
+        img = load_texture(line["texture_path"])
+        image_node = nodes.new("GeometryNodeInputImage")
+        image_node.location = (-1800, y)
+        image_node.image = img
+
+        texture_node = nodes.new("GeometryNodeImageTexture")
+        texture_node.location = (-1600, y)
+        links.new(scale_frame_vector_node.outputs[0], texture_node.inputs[1])
+        links.new(image_node.outputs[0], texture_node.inputs[0])
+
+        sep_node = nodes.new("ShaderNodeSeparateXYZ")
+        sep_node.location = (-1400, y)
+        links.new(texture_node.outputs[0], sep_node.inputs[0])
+
+        scale_math_node = nodes.new("ShaderNodeMath")
+        scale_math_node.operation = "MULTIPLY"
+        scale_math_node.location = (-1200, y)
+        scale_math_node.inputs[1].default_value = line["texture_max_value"]
+        links.new(sep_node.outputs[0], scale_math_node.inputs[0])
+
+        round_math_node = nodes.new("ShaderNodeMath")
+        round_math_node.operation = "ROUND"
+        round_math_node.location = (-1000, y)
+        links.new(scale_math_node.outputs[0], round_math_node.inputs[0])
+
+        line_string_sockets.append(_build_category_line(
+            node_group, round_math_node.outputs[0], line["label"], line["value_labels"], x=-800, y=y))
+
     # Join every line together with a newline delimiter into one multi-line string
     join_all_node = nodes.new("GeometryNodeStringJoin")
     join_all_node.location = (-400, 0)
@@ -4906,10 +4961,41 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
     string_to_curves_node.location = (-200, 0)
     string_to_curves_node.inputs['Size'].default_value = size
     if binary_scale_source_obj is not None:
-        add_binary_scale_driver(string_to_curves_node.inputs['Size'], size / DEFAULT_BINARY_SCALE, binary_scale_source_obj)
+        # Driven ONLY by the independent "frameDisplayScale" sidebar slider
+        # - NOT binaryScale any more. Ben: "not have the info scale with
+        # the binary, that makes animating difficult" - if binaryScale is
+        # itself keyframed (e.g. a zoom effect), the info panel used to
+        # shrink/grow right along with it, making an overlaid HUD-style
+        # readout hard to keep legible; decoupling it means its size now
+        # only changes if frameDisplayScale itself is touched.
+        dr = string_to_curves_node.inputs['Size'].driver_add("default_value").driver
+        dr.type = 'SCRIPTED'
+        var_panel_scale = dr.variables.new()
+        var_panel_scale.name = "panel_scale"
+        var_panel_scale.targets[0].id_type = 'OBJECT'
+        var_panel_scale.targets[0].id = binary_scale_source_obj
+        var_panel_scale.targets[0].data_path = "frameDisplayScale"
+        dr.expression = f"{size} * panel_scale"
     try:
-        string_to_curves_node.inputs['Align X'].default_value = 'CENTER'
-        string_to_curves_node.inputs['Align Y'].default_value = 'MIDDLE'
+        # LEFT/TOP, NOT CENTER/MIDDLE - Ben: "The info still scales with
+        # the binary time index. Its dimensions seem to change. It should
+        # now stay as it is independent of the time index." Verified
+        # directly (measured the evaluated mesh's own bounding box across
+        # several timeIndex values): the object's own Scale is always
+        # exactly (1,1,1) and the panel's HEIGHT never changes at all -
+        # only its WIDTH varies by a small amount, because the displayed
+        # numbers themselves have different digit/sign counts at
+        # different times (e.g. "Time index: 0" vs "Time index: 250") -
+        # not a scale bug at all. With CENTER alignment that width change
+        # made the text visibly grow/shrink from the middle outward in
+        # both directions, reading as "the panel's dimensions changing".
+        # LEFT/TOP anchors the text's own top-left corner instead, so any
+        # remaining width variation (inherent to displaying numbers that
+        # differ in length - unavoidable without fixed-width/padded
+        # formatting) only ever extends further to the right, out of the
+        # way, rather than shifting the whole block's apparent position.
+        string_to_curves_node.inputs['Align X'].default_value = 'LEFT'
+        string_to_curves_node.inputs['Align Y'].default_value = 'TOP'
     except (KeyError, TypeError):
         # Older/newer Blender may expose these as node properties instead of
         # sockets - not essential, just cosmetic centering.
@@ -4928,17 +5014,143 @@ def create_frame_index_display(name, camera_obj=None, location=(0, 0, 0), size=2
     set_material_node.location = (400, 0)
     set_material_node.inputs['Material'].default_value = create_text_display_material(name + "_mat")
     links.new(fill_curve_node.outputs['Mesh'], set_material_node.inputs['Geometry'])
-    links.new(set_material_node.outputs['Geometry'], output_node.inputs[0])
 
-    # Always face the camera: geometry nodes handles WHAT is shown (the text),
-    # a constraint handles the ORIENTATION - simpler than computing a look-at
-    # rotation by hand in nodes.
-    cam = camera_obj or bpy.context.scene.camera
-    if cam:
-        track = obj.constraints.new(type='TRACK_TO')
-        track.target = cam
-        track.track_axis = 'TRACK_Z'
-        track.up_axis = 'UP_Y'
+    # --- Position: Z tracks MAX(every given star's own CURRENT radius) +
+    # a fixed margin (location[2]) - same "stay clear of the growing/
+    # shrinking surface" idea as create_star_label's z_margin, rather than
+    # the old fixed world-space height. Falls back to the old plain-
+    # margin-only behavior if no radius_info was given at all.
+    #
+    # NEITHER this margin NOR the radius conversion below scale with the
+    # live binaryScale any more (Ben: "not have the info scale with the
+    # binary, that makes animating difficult" - see the Size driver above
+    # for the full reasoning) - both are now permanently FROZEN at
+    # DEFAULT_BINARY_SCALE (this addon's own reference/"assumed
+    # calibrated" scale, matching every other binaryScale-ratio-based
+    # driver's own calibration point elsewhere in this file), computed
+    # once here as plain Python floats, no driver at all. The panel's
+    # height still tracks the star's own REAL, evolving Rsun radius over
+    # time (that data itself hasn't changed) - just no longer additionally
+    # rescaled by the artist's own "Scale Binary" slider. ---
+    z_margin_math = nodes.new('ShaderNodeMath')
+    z_margin_math.operation = 'MULTIPLY'
+    z_margin_math.location = (600, -300)
+    # No field input at all (inputs[0] stays at its default 1.0) - same flat
+    # "MULTIPLY-by-1" lift trick create_star_label's own z_margin_math uses.
+    z_margin_math.inputs[0].default_value = 1.0
+    # Frozen at exactly what this evaluated to when binaryScale ==
+    # DEFAULT_BINARY_SCALE (this function's own calibration point) - no
+    # ratio/driver needed, since freezing AT that reference point means
+    # the formula collapses back to the plain constant callers already pass.
+    z_margin_math.inputs[1].default_value = location[2]
+
+    z_source_socket = z_margin_math.outputs[0]
+    if radius_info:
+        frame_input_vector_node2 = nodes.new("FunctionNodeInputVector")
+        frame_input_vector_node2.location = (600, -600)
+        if binary_scale_source_obj is not None:
+            _add_time_index_driver(frame_input_vector_node2, "vector", binary_scale_source_obj, index=0, expression='time_index + 0.5')
+        scale_frame_vector_node2 = nodes.new("ShaderNodeVectorMath")
+        scale_frame_vector_node2.operation = "SCALE"
+        scale_frame_vector_node2.location = (800, -600)
+        scale_frame_vector_node2.inputs[3].default_value = 1. / nr_of_files
+        links.new(frame_input_vector_node2.outputs[0], scale_frame_vector_node2.inputs[0])
+
+        max_radius_socket = None
+        for i, (radius_texture_path, radius_texture_max_value) in enumerate(radius_info):
+            y = -600 - i * 250
+            img_radius = load_texture(radius_texture_path)
+            radius_image_input = nodes.new("GeometryNodeInputImage")
+            radius_image_input.image = img_radius
+            radius_image_input.location = (1000, y)
+            radius_texture_node = nodes.new("GeometryNodeImageTexture")
+            radius_texture_node.location = (1200, y)
+            radius_texture_node.extension = 'EXTEND'
+            links.new(scale_frame_vector_node2.outputs[0], radius_texture_node.inputs[1])
+            links.new(radius_image_input.outputs[0], radius_texture_node.inputs[0])
+
+            sep_radius = nodes.new("ShaderNodeSeparateXYZ")
+            sep_radius.location = (1400, y)
+            links.new(radius_texture_node.outputs[0], sep_radius.inputs[0])
+
+            raw_radius_rsun_math = nodes.new("ShaderNodeMath")
+            raw_radius_rsun_math.operation = "MULTIPLY"
+            raw_radius_rsun_math.location = (1600, y)
+            raw_radius_rsun_math.inputs[1].default_value = radius_texture_max_value
+            links.new(sep_radius.outputs[0], raw_radius_rsun_math.inputs[0])
+
+            # binary_scale_source_obj deliberately NOT passed (None) - see
+            # this function's own docstring above for why the position
+            # shouldn't track live binaryScale any more. Still passes
+            # radial_scale_mode_source_obj (Mass/Rsun/LogR mode-switching
+            # is a fully independent concern from binaryScale-liveness -
+            # confirmed directly: add_radial_scale_switch's own IndexSwitch
+            # driver only ever depends on radial_scale_mode_source_obj).
+            # Baking DEFAULT_BINARY_SCALE into base_mesh_radius here
+            # freezes both the RSUN and LogR branches' own static default
+            # values at exactly what a live driver would compute AT this
+            # function's own reference/"assumed calibrated" scale point -
+            # both branches' static defaults are plain
+            # `sign * base_mesh_radius`, so this one change covers both.
+            scale_radius_math = add_radial_scale_switch(
+                node_group, raw_radius_rsun_math.outputs[0],
+                binary_scale_source_obj=None,
+                radial_scale_mode_source_obj=radial_scale_mode_source_obj,
+                sign=1.0, base_mesh_radius=base_mesh_radius * DEFAULT_BINARY_SCALE, signed_position=False,
+                location=(1800, y),
+            )
+
+            if max_radius_socket is None:
+                max_radius_socket = scale_radius_math.outputs[0]
+            else:
+                max_math = nodes.new('ShaderNodeMath')
+                max_math.operation = 'MAXIMUM'
+                max_math.location = (2000, y)
+                links.new(max_radius_socket, max_math.inputs[0])
+                links.new(scale_radius_math.outputs[0], max_math.inputs[1])
+                max_radius_socket = max_math.outputs[0]
+
+        z_total = nodes.new('ShaderNodeMath')
+        z_total.operation = 'ADD'
+        z_total.location = (2200, -450)
+        links.new(max_radius_socket, z_total.inputs[0])
+        links.new(z_margin_math.outputs[0], z_total.inputs[1])
+        z_source_socket = z_total.outputs[0]
+
+    combine_translation = nodes.new('ShaderNodeCombineXYZ')
+    combine_translation.location = (2400, 0)
+    links.new(z_source_socket, combine_translation.inputs[2])
+
+    transform_node = nodes.new('GeometryNodeTransform')
+    transform_node.location = (2600, 0)
+    # Fixed, non-driven rotation ("aimed in the y direction", Ben's explicit
+    # request, replacing the old camera-TRACK_TO constraint).
+    #
+    # A pure -90 deg rotation about X (tried first) DOES turn the text's
+    # front-facing normal (+Z) to face +Y, but as a side effect also flips
+    # its own "up" direction (local +Y, i.e. which way the glyphs read
+    # upright) from +Z to -Z - Ben: "the info panel does not face the y
+    # direction and is upside down" (upside down for both the star pie and
+    # the binary, confirming this was wrong in create_frame_index_display
+    # itself, not something object-parenting-specific). A single-axis
+    # rotation can't achieve "faces +Y" AND "reads right-side up"
+    # simultaneously (swapping local Y<->Z as unit vectors is a
+    # determinant -1 reflection, not a valid rotation, unless X also
+    # flips) - verified directly via mathutils (tried every axis-aligned
+    # Euler combination in {-180,-90,0,90,180}^3, checked which ones map
+    # local +Z -> world +Y AND local +Y -> world +Z): (90, 0, 180) degrees
+    # was one matching solution, used briefly - Ben: "I changed my mind,
+    # can you make the info in Binary_frame_display face the -y axis
+    # instead?" A fresh equivalent search (target local +Z -> world -Y,
+    # local +Y -> world +Z) found (90, 0, 0) - conveniently the SAME
+    # values create_star_label already uses for its own (unrelated, never
+    # reported as wrong) M1/M2 labels, which also face -Y and are
+    # right-side up - re-verified directly via mathutils, not assumed
+    # just because the numbers matched.
+    transform_node.inputs['Rotation'].default_value = (math.radians(90.0), 0.0, 0.0)
+    links.new(combine_translation.outputs[0], transform_node.inputs['Translation'])
+    links.new(set_material_node.outputs['Geometry'], transform_node.inputs['Geometry'])
+    links.new(transform_node.outputs['Geometry'], output_node.inputs[0])
 
     return obj
 
@@ -4969,6 +5181,75 @@ def _build_info_line(node_group, value_socket, label, suffix, decimals, x, y):
     # connect in reverse (suffix, value, label) so the result reads label+value+suffix.
     links.new(suffix_node.outputs['String'], join_node.inputs['Strings'])
     links.new(value_to_string_node.outputs['String'], join_node.inputs['Strings'])
+    links.new(label_node.outputs['String'], join_node.inputs['Strings'])
+
+    return join_node.outputs['String']
+
+
+def _build_category_line(node_group, rounded_value_socket, label, value_labels, x, y):
+    '''Builds "label + category_string" as a single joined string for one
+    line of create_frame_index_display, returning the resulting String
+    output socket - the categorical counterpart to _build_info_line, for a
+    baked value that's a small INTEGER CODE (e.g. core_burning_stage's 0-4)
+    rather than a continuous number to format with decimals. Ben: "for
+    example in the info panel show what M1 and M2 are burning at the time".
+
+    rounded_value_socket must already be rounded to the nearest integer
+    (create_frame_index_display's own caller does this with a ROUND math
+    node before calling here - EXR/float-texture round-trip precision is
+    comfortably good enough for a handful of small integer codes, but the
+    comparison chain below needs an exact match, not a "close enough" one).
+
+    value_labels: dict mapping each expected integer code to its display
+    string, e.g. {0: "None", 1: "H", 2: "He", 3: "C", 4: "O"}. Built as a
+    chain of FunctionNodeCompare (INT, EQUAL) + GeometryNodeSwitch (STRING)
+    pairs - one per entry - the same general "drive a discrete choice from
+    a baked scalar" shape as an EnumProperty-driven IndexSwitch elsewhere in
+    this file, just via chained Switch nodes since GeometryNodeIndexSwitch
+    does not support a STRING item type.'''
+    nodes = node_group.nodes
+    links = node_group.links
+
+    label_node = nodes.new('FunctionNodeInputString')
+    label_node.location = (x, y - 60)
+    label_node.string = label
+
+    result_socket = None
+    for i, (code, value_label) in enumerate(sorted(value_labels.items())):
+        yy = y - 200 - i * 150
+
+        compare_node = nodes.new('FunctionNodeCompare')
+        # FLOAT + EQUAL (with its own Epsilon input), NOT data_type='INT' -
+        # verified directly that FLOAT-mode is the one with a built-in
+        # tolerance (Epsilon, default 0.001); INT-mode only exposes a bare
+        # A/B (no tolerance at all, and needs an implicit float->int
+        # conversion on the incoming link whose exact rounding behavior
+        # wasn't worth relying on unverified). Comparing in float space
+        # with a generous epsilon (0.1 - comfortably bigger than any
+        # EXR/driver round-trip noise, comfortably smaller than the 1.0
+        # gap between adjacent codes) sidesteps that entirely.
+        compare_node.data_type = 'FLOAT'
+        compare_node.operation = 'EQUAL'
+        compare_node.location = (x, yy)
+        compare_node.inputs['B'].default_value = float(code)
+        compare_node.inputs['Epsilon'].default_value = 0.1
+        links.new(rounded_value_socket, compare_node.inputs['A'])
+
+        switch_node = nodes.new('GeometryNodeSwitch')
+        switch_node.input_type = 'STRING'
+        switch_node.location = (x + 200, yy)
+        switch_node.inputs[2].default_value = value_label  # True
+        if result_socket is None:
+            switch_node.inputs[1].default_value = "?"  # False: fallback if nothing matches
+        else:
+            links.new(result_socket, switch_node.inputs[1])  # False: whatever the chain found so far
+        links.new(compare_node.outputs['Result'], switch_node.inputs['Switch'])
+        result_socket = switch_node.outputs[0]
+
+    join_node = nodes.new('GeometryNodeStringJoin')
+    join_node.location = (x + 400, y)
+    join_node.inputs['Delimiter'].default_value = ""
+    links.new(result_socket, join_node.inputs['Strings'])
     links.new(label_node.outputs['String'], join_node.inputs['Strings'])
 
     return join_node.outputs['String']
