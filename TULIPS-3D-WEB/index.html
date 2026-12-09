@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TULIPS-3D Web</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="dropzone">
+      <div id="dropzone-inner">
+        <div class="logo-card landing-logo"><img src="/images/Tulips3D_acronym_text_transparent.png" alt="TULIPS-3D" /></div>
+        <p class="credits">Developed by <a href="https://evalaplace.github.io/" target="_blank" rel="noopener">Eva Laplace</a> and <a href="https://www.linkedin.com/in/bldevries/" target="_blank" rel="noopener">B.L. de Vries</a></p>
+        <hr class="section-divider" />
+        <h2 id="drop-heading">Drop a <code>.tulips3dweb</code> bundle here</h2>
+        <input type="file" id="file-input" accept=".tulips3dweb" multiple />
+        <p class="hint">Bundles are produced by <code>DataPrepTulips3D.convertMesaData()</code> (<a href="https://github.com/bldevries/DataPrepTulips3D" target="_blank" rel="noopener">get it on GitHub</a>) from an existing MESA run.</p>
+
+        <div id="standard-bundles">
+          <hr class="section-divider" />
+          <h2>Or load a built-in example</h2>
+
+          <div class="example-group">
+            <p class="example-group-label">11 Solar mass single star</p>
+            <div class="button-row example-resolution-row">
+              <button type="button" data-url="examples/single_11Msun_van_Eva_t100.tulips3dweb" data-filename="single_11Msun_van_Eva_t100.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Low (6.7 MB)</span></button>
+              <button type="button" data-url="examples/single_11Msun_van_Eva_t500.tulips3dweb" data-filename="single_11Msun_van_Eva_t500.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Medium (34 MB)</span></button>
+              <button type="button" data-url="examples/single_11Msun_van_Eva_t1000.tulips3dweb" data-filename="single_11Msun_van_Eva_t1000.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">High (67 MB)</span></button>
+            </div>
+          </div>
+
+          <div class="example-group">
+            <p class="example-group-label">Binary example</p>
+            <div class="button-row example-resolution-row">
+              <button type="button" data-url="examples/binary_8.4days_5Msun_3.125Msun_van_Eva_t100.tulips3dweb" data-filename="binary_8.4days_5Msun_3.125Msun_van_Eva_t100.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Low (57 MB)</span></button>
+              <button type="button" data-url="examples/binary_8.4days_5Msun_3.125Msun_van_Eva_t500.tulips3dweb" data-filename="binary_8.4days_5Msun_3.125Msun_van_Eva_t500.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Medium (287 MB)</span></button>
+              <button type="button" data-url="examples/binary_8.4days_5Msun_3.125Msun_van_Eva_t1000.tulips3dweb" data-filename="binary_8.4days_5Msun_3.125Msun_van_Eva_t1000.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">High (573 MB)</span></button>
+            </div>
+          </div>
+
+          <div class="example-group">
+            <p class="example-group-label">Binary example with rotation</p>
+            <div class="button-row example-resolution-row">
+              <button type="button" data-url="examples/binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t100.tulips3dweb" data-filename="binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t100.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Low (57 MB)</span></button>
+              <button type="button" data-url="examples/binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t500.tulips3dweb" data-filename="binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t500.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">Medium (285 MB)</span></button>
+              <button type="button" data-url="examples/binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t1000.tulips3dweb" data-filename="binary_spin_contact_8.4days_5Msun_3.125Msun_v2_t1000.tulips3dweb"><span class="btn-progress-fill"></span><span class="btn-label">High (571 MB)</span></button>
+            </div>
+          </div>
+
+          <p class="hint">(Low/Medium/High = t_resolution 100/500/1000 - more time steps means smoother animation but a bigger download)</p>
+        </div>
+
+        <hr class="section-divider" />
+        <p class="hint">Found a bug? Report a data preparation bug <a href="https://github.com/bldevries/DataPrepTulips3D" target="_blank" rel="noopener">here</a>. Or report a web application bug <a href="https://github.com/bldevries/tulips3d" target="_blank" rel="noopener">here</a>.</p>
+
+        <a class="logo-card viewer-logo landing-surf-logo" href="http://www.surf.nl" target="_blank" rel="noopener">
+          <img src="/images/surf_vis_logo.png" alt="SURF Visualisation" />
+        </a>
+      </div>
+    </div>
+
+    <div id="viewer" class="hidden">
+      <div id="sidebar-left" class="sidebar">
+        <div class="sidebar-section">
+          <div class="logo-card viewer-logo">
+            <div class="logo-img-wrap">
+              <img src="/images/Tulips3D_acronym_text_transparent.png" alt="TULIPS-3D" />
+              <div class="logo-tagline-mask"></div>
+            </div>
+          </div>
+          <button id="btn-reload">⟲ Load different file(s)</button>
+        </div>
+
+        <div class="sidebar-section" id="mode-switch-section">
+          <h2>View</h2>
+          <div class="button-row">
+            <button id="mode-profile" class="mode-btn" data-tooltip="Show a single star's internal structure as a radial cross-section (density, temperature, composition, and more).">Profile</button>
+            <button id="mode-binary" class="mode-btn" data-tooltip="Show both stars orbiting their center of mass, with optional Roche lobes, mass transfer, and rotation visualizations.">Binary</button>
+          </div>
+        </div>
+
+        <div class="sidebar-section hidden" id="time-scale-section">
+          <h2>Time Scale</h2>
+          <select id="time-scale-select" data-tooltip="Choose how time steps are spaced: Log &rarr; End compresses steps near the end of the run (where evolution is fastest), Linear spaces them evenly in real time, and Model Number steps through the original MESA model numbers one by one.">
+            <option value="log_to_end">Log &rarr; End</option>
+            <option value="linear">Linear</option>
+            <option value="model_number">Model Number</option>
+          </select>
+        </div>
+
+        <div class="sidebar-section">
+          <h2>Time</h2>
+          <input type="range" id="time-slider" min="0" max="999" value="0" data-tooltip="Scrub through the loaded run's time steps - drag to jump to any point in the evolution." />
+          <div class="button-row">
+            <button id="btn-play" data-tooltip="Animate automatically through the time steps from the current position.">&#9654; Play</button>
+          </div>
+          <div id="time-readout" class="readout"></div>
+        </div>
+
+        <div class="sidebar-section" id="profile-controls">
+          <h2>Radial Scale</h2>
+          <select id="radial-scale-select" data-tooltip="Choose how radius maps to screen distance: true physical radius, enclosed mass, or a log-compressed radius - useful when the core is many orders of magnitude smaller than the envelope.">
+            <option value="RSUN">Physical Radius (Rsun)</option>
+            <option value="MASS">Enclosed Mass</option>
+            <option value="LOGR">log10(Rsun)</option>
+          </select>
+          <hr class="section-divider" />
+          <h2>MESA Profile</h2>
+          <select id="profile-select" data-tooltip="Choose which saved MESA profile (a snapshot of the star's internal structure at one point in time) to display."></select>
+          <div id="profile-color-legend" data-tooltip="What the current MESA Profile coloring means: a swatch per category for mixing type/chemical composition, or a gradient bar for a plain numeric quantity."></div>
+          <div id="rotation-arrow-section" class="hidden">
+            <hr class="section-divider" />
+            <h2>Rotation Arrow</h2>
+            <label data-tooltip="Show an arrow above the star whose length indicates its surface rotation rate (only available if the run tracked rotation)."><input type="checkbox" id="show-rotation-arrow" /> Show</label>
+          </div>
+        </div>
+
+        <div class="sidebar-section" id="binary-controls">
+          <h2>Camera</h2>
+          <label data-tooltip="Automatically zoom and recenter the camera every frame so both stars stay nicely framed - not too far out, not too close - as the system's separation and stellar radii change over time. You can still freely orbit (drag) the view; manual zoom/pan are taken over while this is on."><input type="checkbox" id="auto-camera" /> Auto Camera</label>
+          <h2>Star Options</h2>
+          <label data-tooltip="Tint each star's surface by its effective temperature (Teff) instead of showing its raw procedural or texture detail color."><input type="checkbox" id="use-teff-coloring" checked /> Teff coloring</label>
+          <label data-tooltip="Show an arrow above each star whose length indicates its own surface rotation rate."><input type="checkbox" id="show-rotation-arrows" /> Rotation arrows</label>
+          <h2>Labels and Reference Points</h2>
+          <label data-tooltip="Show text labels naming each star. A star's label is shown automatically even when this is off, whenever it becomes too small on screen to see by eye."><input type="checkbox" id="show-star-labels" checked /> M1 / M2 labels</label>
+          <label data-tooltip="Show a marker at the system's center of mass - the fixed point both stars orbit around."><input type="checkbox" id="show-origin" checked /> Show origin (CM)</label>
+          <label data-tooltip="Show each star's own orbital path around the center of mass, sized to its current separation at this time step - it updates as the orbit itself grows or shrinks over the run."><input type="checkbox" id="show-orbit-paths" /> Show orbit paths</label>
+          <label data-tooltip="Show markers at the three Lagrange points relevant to the binary's Roche geometry."><input type="checkbox" id="show-lpoints" /> Show L1 / L2 / L3 points</label>
+          <h2>Mass Transfer</h2>
+          <label data-tooltip="Show each star's Roche lobe: the equipotential surface beyond which its own gravity no longer holds material, which can then transfer to the companion star."><input type="checkbox" id="show-rochelobes" /> Show Roche lobes</label>
+          <label data-tooltip="Render each Roche lobe as a solid, semi-transparent surface instead of only its outline rings - useful for comparing a star's own size against its Roche lobe."><input type="checkbox" id="show-rochelobe-droplets" /> Solid droplets</label>
+          <label data-tooltip="Show the binary system's full gravitational potential landscape as a 3D mesh surface."><input type="checkbox" id="show-potential-grid" /> Show potential grid</label>
+          <label data-tooltip="Draw the potential grid as wireframe lines only, without the solid shaded surface underneath."><input type="checkbox" id="potential-grid-wireframe" checked /> Wireframe only</label>
+          <label data-tooltip="Show a line connecting the mass-losing star (donor) to the mass-gaining star (accretor)."><input type="checkbox" id="show-donor-accretor-line" /> Donor&ndash;accretor line</label>
+          <label data-tooltip="Show an animated particle stream visualizing mass flowing from the donor star to the accretor through the L1 point, when the mass transfer rate is high enough."><input type="checkbox" id="show-mass-transfer-particles" checked /> Particle stream</label>
+          <h2>Orbital Rotation</h2>
+          <label data-tooltip="Slowly spin the whole binary system around its center of mass over time, visualizing the orbit itself rather than just each star's own position."><input type="checkbox" id="rotate-around-cm" /> Rotate around CM</label>
+        </div>
+      </div>
+
+      <div id="canvas-container"></div>
+
+      <div id="sidebar-right" class="sidebar">
+        <div class="sidebar-section">
+          <a class="logo-card viewer-logo" href="http://www.surf.nl" target="_blank" rel="noopener">
+            <img src="/images/surf_vis_logo.png" alt="SURF Visualisation" />
+          </a>
+        </div>
+
+        <div class="sidebar-section" data-tooltip="Live physical properties of the star(s) - age, temperature, radius, and more - at the current time step.">
+          <h2>Info</h2>
+          <div id="info-panel"></div>
+        </div>
+
+        <div class="sidebar-section" id="teff-colorbar-section" data-tooltip="The star's surface colour is tinted by its effective temperature (Teff) - hotter at left, cooler at right. Colours are exaggerated toward red/blue for legibility, not real-life blackbody colours. The marker(s) show each star's current Teff.">
+          <h2>Surface Color</h2>
+          <canvas id="teff-colorbar" class="gradient-colorbar" width="268" height="52"></canvas>
+        </div>
+
+        <div class="sidebar-section hidden" id="hr-diagram-section" data-tooltip="Hertzsprung&ndash;Russell diagram: luminosity vs. surface temperature, tracing each star's evolutionary path. The dot marks the current time step.">
+          <h2>HR Diagram</h2>
+          <canvas id="hr-diagram" width="268" height="190"></canvas>
+        </div>
+
+        <div class="sidebar-section hidden" id="core-burning-section" data-tooltip="Core temperature vs. core density, with dashed curves marking where hydrogen, helium, carbon, and oxygen ignite (taken directly from MESA's own bundled ignition-boundary data, the same reference lines its TRho_Profile plot uses) - shows which fusion stage each star's core is currently in.">
+          <h2>Core Burning (T&ndash;Rho)</h2>
+          <canvas id="core-burning-diagram" width="268" height="190"></canvas>
+        </div>
+
+        <div class="sidebar-section hidden" id="mass-transfer-diagram-section" data-tooltip="Mass transfer rate (log scale) between the two stars over time, with a vertical line marking the current time step.">
+          <h2>Mass Transfer Rate</h2>
+          <canvas id="mass-transfer-diagram" width="268" height="190"></canvas>
+        </div>
+
+        <div class="sidebar-section hidden" id="rotation-diagram-section" data-tooltip="Surface rotation rate of each star and the orbital rotation rate, on a shared log scale - a star's curve touching the orbital curve means it is tidally locked with the orbit.">
+          <h2>Rotation Rate</h2>
+          <canvas id="rotation-diagram" width="268" height="190"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

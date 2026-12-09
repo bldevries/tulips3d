@@ -1,0 +1,418 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b0d12;
+  --panel: #14171f;
+  --border: #262b38;
+  --text: #e4e7ef;
+  --muted: #8b93a7;
+  --accent: #6fb7ff;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+
+.hidden { display: none !important; }
+
+#dropzone {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow-y: auto; /* the page now has more content (credits, SURF logo) than fits some viewports - html/body/#app's own overflow:hidden only clips what overflows THEIR box, this is its own independent scroll container */
+}
+/* Plain "center" on a flex container whose content is taller than it
+   clips the overflow symmetrically top AND bottom with no way to
+   scroll back up to the clipped top part (a well-known flexbox/
+   scrolling gotcha) - "safe center" falls back to start-alignment
+   instead once content overflows, keeping the whole thing reachable by
+   scrolling. Kept as a second declaration (not a replacement) so
+   browsers that don't recognize "safe" yet silently keep the plain
+   "center" above instead of dropping the whole rule. */
+#dropzone { align-items: safe center; }
+
+#dropzone-inner {
+  max-width: 1300px; /* wide enough for the 5x landing logo (1120px) without clipping */
+  width: 90%;
+  text-align: center;
+  padding: 48px;
+  border: 2px dashed var(--border);
+  border-radius: 16px;
+  /* ~2 lines of space OUTSIDE the dashed box itself (above and below),
+     not inside it - moved here from a margin on .landing-logo, which
+     put the space above the logo but still inside the dashed border. */
+  margin-top: 3rem;
+  margin-bottom: 3rem;
+}
+
+/* The logo PNG has black wordmark text, transparent elsewhere - needs a
+   light backing plate to read against this app's dark theme, rather than
+   a CSS filter (which would also wreck the tulip icon's own real colours). */
+.logo-card {
+  display: inline-block;
+  background: #f4f5f7;
+  border-radius: 10px;
+  line-height: 0;
+  text-decoration: none; /* .logo-card is also used on an <a> (the SURF logo link) */
+}
+.logo-card img { display: block; }
+
+.landing-logo { padding: 10px 16px; margin-bottom: 1.25rem; }
+.landing-logo img { height: 280px; width: auto; } /* 5x the original 56px */
+
+.viewer-logo {
+  /* Ben: moved from a floating overlay on top of the canvas into a plain
+     block at the top of the left sidebar ("This left panel can hold all
+     the logo, the switch to binary and profile and options to
+     display"). */
+  display: block;
+  padding: 6px 10px;
+  margin-bottom: 12px;
+}
+/* The image itself is untouched here - same aspect, same scale-to-56px
+   sizing as the rest of the card - a horizontal-row crop was tried first
+   and reverted: the icon's own circle dips down (to row ~351 of 384) far
+   enough to share rows with the tagline band (328-356), so clipping rows
+   to remove the tagline also sliced off part of the icon. The tagline
+   text itself only occupies the BOTTOM-RIGHT corner (confirmed by
+   directly sampling the PNG's alpha channel: tagline content spans
+   x:[460,1449], y:[328,356] of the 1536x384 source, well clear of the
+   icon's own x<450 footprint even where their rows overlap) - so instead
+   a plain rectangle, coloured the same as this card's own background,
+   is positioned over just that corner to visually erase the now-
+   illegible tagline without affecting the icon or wordmark at all. */
+.logo-img-wrap { position: relative; display: inline-block; line-height: 0; }
+.viewer-logo img { height: 56px; width: auto; display: block; } /* 2x the original 28px */
+
+/* The SURF Visualisation logo source PNG (310x52, wide/short wordmark)
+   was padded with white above/below to 310x76 (public/images/
+   surf_vis_logo.png - the checked-in file IS the padded version, not
+   this app's own asset pipeline) specifically so it can share the exact
+   same .viewer-logo img{height:56px} rule as the TULIPS-3D logo without
+   overflowing the sidebar - at 56px display height the real "SURF
+   Visualisation" text now renders at 76/310*... effectively ~38px tall
+   (its own share of the padded canvas), giving a display width of
+   ~228px, comfortably inside the card's ~248px budget - Ben: "add a bit
+   of white above and below to the image so that the text stays as is,
+   but its just as high as the tulips3d logo" (i.e. don't stretch the
+   wordmark itself to fit - pad the canvas instead, matching the overall
+   BOX height exactly, same as the first approach's literal "match
+   56px" ask without that one's overflow problem). No CSS override
+   needed beyond the shared .viewer-logo rule above. */
+.logo-tagline-mask {
+  position: absolute;
+  /* An earlier 30% value here was wrong (still showed "T" and "o" from
+     "Tool") - it came from measuring the tagline's left edge with an
+     artificial x>=460 floor already baked into that measurement script,
+     which can't help but report >=460 regardless of where the real
+     content starts. Re-measured with NO floor at all: in the row range
+     the icon and tagline both occupy (y 300-360 of 384), the icon's own
+     content ends at x=309 and the tagline's own first glyph starts at
+     x=435 - a clean, unconstrained 125px gap. 24% (x~=369) sits in the
+     middle of that real gap, clear of both. */
+  left: 24%;
+  top: 80%;    /* just past the wordmark's own bottom edge (y=290 of 384, ~75.5%), before the tagline starts (y=328, ~85.4%) */
+  right: 0;
+  bottom: 0;
+  background: #f4f5f7; /* matches .logo-card's own background exactly */
+}
+
+/* #dropzone-inner itself is now wide (to fit the 5x logo below) - keep
+   everything else at the original comfortable reading width, centred. */
+#dropzone-inner > *:not(.logo-card) { max-width: 560px; margin-left: auto; margin-right: auto; }
+
+/* Same SURF Visualisation logo as the right sidebar (see .viewer-logo
+   img's own doc comment for why the source PNG is pre-padded to 310x76
+   rather than stretched) - Ben: "place this logo on the opening page,
+   under the examples and also with the link". .viewer-logo sets
+   display:block (see its own comment) which is fine inside the narrow
+   sidebar (its block-fill width is close enough to the image's own
+   ~228px that the extra slack isn't obvious) but stretches to the much
+   wider #dropzone-inner's full width here, into an oversized card with
+   a big empty white bar - overridden back to shrink-to-fit + centred,
+   matching .landing-logo's own (unmodified) sizing approach. */
+.landing-surf-logo { display: inline-block; width: auto; margin-top: 1.75rem; }
+
+/* Ben: "Write: Developed by Eva Laplace ... and B.L. de Vries ...
+   Format in slightly larger size than regular text" - "regular text"
+   here is the default (unstyled, 1rem) paragraph text like "Drop a
+   .tulips3dweb bundle here, or" just below it, not the smaller 0.8rem
+   .hint text further down. */
+.credits { font-size: 1.15rem; margin-bottom: 1.25rem; }
+
+#dropzone-inner h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+#dropzone-inner h2 { font-size: 1.2rem; font-weight: 600; margin: 0 0 0.5rem; color: var(--muted); }
+#dropzone-inner h2#drop-heading { margin-bottom: 1.5rem; }
+#dropzone-inner p { color: var(--muted); line-height: 1.5; }
+#dropzone-inner .hint { font-size: 0.8rem; margin-top: 1.5rem; }
+#dropzone-inner a { color: var(--accent); }
+#dropzone-inner code {
+  background: var(--panel);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+#dropzone.dragover #dropzone-inner {
+  border-color: var(--accent);
+  background: rgba(111, 183, 255, 0.05);
+}
+
+#viewer {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  /* Both sidebars are fixed-width (300px, flex-shrink:0) and the mini plot
+   * canvases inside sidebar-right have their own fixed-pixel wrapper size
+   * (see katexLabel.js's wrapCanvasWithOverlay - not CSS-responsive), so
+   * neither sidebar can shrink to fit a narrow window; #canvas-container
+   * (below) has its own floor too, for its own separate reason. Below that
+   * combined minimum, #app's own overflow:hidden used to silently clip
+   * whatever didn't fit - in practice always sidebar-right, since it's
+   * last in DOM/flex order - with no way to reach it at all (Ben: "when
+   * the browser window is small, the right panel does not show").
+   * overflow-x:auto turns that into a horizontal scrollbar on this row
+   * instead: both sidebars - and the 3D view - stay fully reachable at any
+   * window size, just via a scroll at the narrowest sizes. */
+  overflow-x: auto;
+}
+
+#canvas-container {
+  flex: 1 1 0;
+  /* Without this, the actual bug: a flex item's default min-width is
+   * "auto", which resolves to its CONTENT's min-content size whenever
+   * overflow is visible (the default, as here) - and for a box whose
+   * content is a single replaced element (the three.js <canvas>) with an
+   * explicit pixel width already set on it, that min-content size is just
+   * that explicit width, not something smaller. sceneSetup.js's resize()
+   * sets the canvas's style.width to THIS container's own clientWidth on
+   * every window "resize" event - so the two feed each other: whatever
+   * width the canvas last rendered at becomes this container's new floor,
+   * which keeps clientWidth from ever getting smaller, which keeps the
+   * canvas from ever being told to shrink either. The loop locks the 3D
+   * view (and by extension the whole #viewer row) at whatever width it
+   * happened to reach on first load, so once that's wider than the window
+   * minus both fixed-width sidebars, sidebar-right has nowhere left to go
+   * and gets clipped by #app's overflow:hidden with no way back - this is
+   * the actual cause of Ben's "right panel does not show" report, not
+   * simply "the sidebars are too wide". Setting min-width explicitly
+   * (instead of leaving it auto) breaks the loop: the container can now
+   * actually shrink, so resize() sees a genuinely smaller clientWidth and
+   * sets the canvas smaller too, every time. 280px keeps the 3D view at a
+   * still-usable size; below the combined floor (2x300px sidebar +
+   * 280px), #viewer's own overflow-x:auto (above) takes over instead of
+   * clipping anything. */
+  min-width: 280px;
+  position: relative;
+}
+
+#canvas-container canvas { display: block; }
+
+.sidebar {
+  width: 300px;
+  flex-shrink: 0;
+  background: var(--panel);
+  overflow-y: auto;
+  padding: 16px;
+}
+
+#sidebar-left { border-right: 1px solid var(--border); }
+#sidebar-right { border-left: 1px solid var(--border); }
+
+.sidebar-section {
+  margin-bottom: 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-section:last-child { border-bottom: none; }
+
+.section-divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0 16px 0;
+}
+
+.sidebar-section h2 {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin: 0 0 8px 0;
+}
+
+.sidebar-section label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+  cursor: pointer;
+}
+
+select, input[type="file"], button {
+  width: 100%;
+  background: #1c2029;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
+}
+
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { cursor: not-allowed; opacity: 0.4; }
+button:disabled:hover { border-color: var(--border); }
+
+.button-row { display: flex; gap: 8px; }
+.button-row button { flex: 1; margin-bottom: 0; }
+.mode-btn.active { background: var(--accent); color: #06111d; font-weight: 600; border-color: var(--accent); }
+
+/* Stacked, not side-by-side like a plain .button-row - with three
+   example DATASETS now (11 Msun single, binary, binary-with-rotation),
+   each its own group of three resolution buttons, there isn't room to
+   lay all of that out in one row. */
+#standard-bundles .button-row { flex-direction: column; }
+/* Each dataset's own Low/Medium/High trio DOES go side-by-side, re-
+   overriding the column rule just above (same specificity, so this
+   must come after it in source order to win) - their labels are short
+   enough to fit three to a row. */
+#standard-bundles .example-resolution-row { flex-direction: row; }
+.example-group { margin-bottom: 10px; }
+.example-group-label { font-size: 0.8rem; font-weight: 700; color: var(--muted); margin: 0 0 4px; }
+/* Download/unpack progress for the example-bundle buttons: a fill bar
+   growing left-to-right behind the label, inside the button itself
+   (rather than a separate element) so it needs no extra layout space. */
+#standard-bundles button { position: relative; overflow: hidden; }
+.btn-progress-fill {
+  position: absolute;
+  top: 0; left: 0; bottom: 0;
+  width: 0%;
+  background: rgba(111, 183, 255, 0.35);
+  transition: width 0.15s linear;
+}
+.btn-label { position: relative; }
+
+input[type="range"] { width: 100%; }
+
+.readout {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+#hr-diagram, #core-burning-diagram, #mass-transfer-diagram, #rotation-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #0b0d12;
+  border-radius: 6px;
+}
+
+.gradient-colorbar {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-bottom: 8px;
+  cursor: help;
+}
+
+/* "MESA Profile" colorMode legend (see profileColorLegend.js) - either
+ * this swatch grid (mixing type / chemical composition) or a plain
+ * .gradient-colorbar (every other, numeric, colorMode). */
+.color-legend-swatches {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-auto-flow: column; /* row count set inline per-call - see profileColorLegend.js */
+  gap: 3px 10px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.color-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.color-legend-row span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.color-legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+}
+#profile-color-legend[data-tooltip] { cursor: help; }
+
+.color-legend-units {
+  font-size: 0.68rem;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 2px;
+}
+
+#info-panel {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+#info-panel .info-line {
+  line-height: 1.6;
+}
+
+#label-layer {
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%; height: 100%;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.star-label {
+  position: absolute;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-shadow: 0 0 6px rgba(0,0,0,0.9), 0 0 2px rgba(0,0,0,0.9);
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+}
+
+/* Hover "info float-over" bubble - see tooltip.js. One shared element,
+ * repositioned per target rather than a tooltip per element. */
+.tooltip-bubble {
+  display: none;
+  position: fixed;
+  z-index: 1000;
+  max-width: 240px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 8px 10px;
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+/* The diagram sections are the only tooltip targets that aren't already an
+ * interactive control (checkbox/select/button already have their own
+ * pointer/default cursor) - give just those a "help available" affordance. */
+.sidebar-section[data-tooltip] { cursor: help; }
