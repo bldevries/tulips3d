@@ -18,9 +18,14 @@ import { ProfileView } from "./profileView.js";
  * info-panel layout and camera-fit/label handling. */
 export class BinaryProfileView {
   constructor(scene, bundleStar1, bundleStar2, luts) {
-    this.pv1 = new ProfileView(scene, bundleStar1, luts);
-    this.pv2 = new ProfileView(scene, bundleStar2, luts);
+    // Opposite radius-axis sides (see ProfileView's own axisSideSign doc
+    // comment) - each wedge's axis points away from the other instead of
+    // both pointing the same fixed world direction and colliding once
+    // shifted next to each other by this.update()'s own gap layout below.
+    this.pv1 = new ProfileView(scene, bundleStar1, luts, -1);
+    this.pv2 = new ProfileView(scene, bundleStar2, luts, 1);
     this.isBinary = true;
+    this._syncColorRange(this.colorMode);
   }
 
   // t_resolution/prof_labels/chem_abun are assumed shared across both
@@ -32,9 +37,42 @@ export class BinaryProfileView {
   get chemAbun() { return this.pv1.chemAbun; }
   get colorMode() { return this.pv1.colorMode; }
 
-  setColorMode(mode) { this.pv1.setColorMode(mode); this.pv2.setColorMode(mode); }
+  setColorMode(mode) {
+    this.pv1.setColorMode(mode);
+    this.pv2.setColorMode(mode);
+    this._syncColorRange(mode);
+  }
   setRadialMode(mode) { this.pv1.setRadialMode(mode); this.pv2.setRadialMode(mode); }
   setShowArrow(v) { this.pv1.setShowArrow(v); this.pv2.setShowArrow(v); }
+  setShowRadiusAxis(v) { this.pv1.setShowRadiusAxis(v); this.pv2.setShowRadiusAxis(v); }
+
+  /** Installs a SHARED colour-range override on both wedges, combining
+   * both stars' own actual data (min of mins, max of maxes) - the one
+   * "MESA Profile" legend/colour scale is shared between both wedges in
+   * this side-by-side view (see profileColorLegend.js), so it needs to
+   * actually describe both of them, not just whichever one's own range
+   * happened to be read first. Clears any previous override FIRST so
+   * each view's own getColorRange() recomputes fresh for the NEW
+   * colorMode rather than returning the stale override from whatever
+   * mode was active before. No-op (overrides cleared, not reinstalled)
+   * for "mixing_type"/"__chem__", which use discrete palettes with no
+   * gradient range to share. */
+  _syncColorRange(mode) {
+    this.pv1.setColorRangeOverride(null);
+    this.pv2.setColorRangeOverride(null);
+    const r1 = this.pv1.getColorRange(mode);
+    const r2 = this.pv2.getColorRange(mode);
+    if (!r1 || !r2) return;
+    const combined = { min: Math.min(r1.min, r2.min), max: Math.max(r1.max, r2.max) };
+    this.pv1.setColorRangeOverride(combined);
+    this.pv2.setColorRangeOverride(combined);
+  }
+
+  /** Same shared range _syncColorRange above installs - read by
+   * profileColorLegend.js via the generic profileView.getColorRange()
+   * call (pv1's and pv2's overrides are always kept identical, so
+   * either would do). */
+  getColorRange(mode) { return this.pv1.getColorRange(mode); }
 
   update(frame) {
     const info1 = this.pv1.update(frame);

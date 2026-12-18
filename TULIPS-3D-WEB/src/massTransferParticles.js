@@ -28,6 +28,29 @@ import * as THREE from "three";
 const MT_SPEED = 1 / 40; // artist pace (fraction of one full donor->accretor traverse per Time Index step) - NOT tied to the real mass-transfer timescale, which swings over many orders of magnitude across a run and would look either frozen or instantaneous if used directly - same reasoning as BinaryView's own ROTATION_SPEED.
 const ACCRETOR_SPREAD_FRACTION = 0.35; // the stream narrows to a single exact point at L1, then re-spreads onto only a modest fraction of the accretor's own facing hemisphere (a "hotspot"), not its whole face.
 
+// Shared with BinaryProfileView (the side-by-side Profile-mode particle
+// stream between the two wedges, Ben: "add the option to the profile
+// view that it can also show the mass-transfer particles") - exported
+// from here, not redefined there, so the two views can never drift out
+// of sync on what "enough mass transfer to show particles" means.
+export const MT_MAX_PARTICLES = 600; // Ben: "make the particle flow a bit more dense" (was 300)
+// Fixed physical thresholds (log10 Msun/yr), not derived from this
+// dataset's own range - genuine Roche-lobe-overflow mass transfer in a
+// close binary typically spans roughly this range; ambient stellar-wind
+// mass loss (well below MIN) isn't the kind of "mass transfer" this
+// feature is meant to visualise, so it correctly shows zero particles
+// for that. Same role MASS_TRANSFER_MDOT_THRESHOLD plays in the Blender
+// addon, just as a continuous ramp instead of a single hard cutoff -
+// Ben: "Link the amount of particles to the mass transfer rate".
+const MT_LOG_MDOT_MIN = -9.5;
+const MT_LOG_MDOT_MAX = -5.0;
+
+export function mdotToParticleCount(logMdot) {
+  if (logMdot === undefined || !Number.isFinite(logMdot)) return 0;
+  const frac = (logMdot - MT_LOG_MDOT_MIN) / (MT_LOG_MDOT_MAX - MT_LOG_MDOT_MIN);
+  return Math.round(Math.max(0, Math.min(1, frac)) * MT_MAX_PARTICLES);
+}
+
 // Ben: "color the particles as the donor star effective temperature.
 // But also let them become somewhat bluer in the L1 point and then
 // while they move to the accretor start give them the effective

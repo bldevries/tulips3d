@@ -83,8 +83,21 @@ export async function loadColorLuts() {
     return hslToRgb(h, s, l, out);
   }
 
-  function profileValueToColor(value, out = new THREE.Color()) {
-    const t = (value - profileLut.vmin) / (profileLut.vmax - profileLut.vmin);
+  /** `range`: {min, max} - the ACTUAL span of the quantity currently
+   * being coloured (e.g. one profile column's real min/max across the
+   * whole loaded dataset - see ProfileView.getColorRange), not
+   * profileLut's own baked vmin/vmax (Ben: "the he4 scale does not make
+   * sense and differences are not visible very well ... it is better to
+   * check for the min and max in the data and use that as scale",
+   * generalized to every plain numeric profile quantity - mass, logT,
+   * logRho, en, etc - not just he4). profileLut's baked rgb samples are
+   * still the fixed colour RAMP itself (same Purples_r+hot_r merge the
+   * Blender addon uses - see tools/bake_color_luts.py); only the
+   * value->[0,1] normalization driving which sample gets picked is now
+   * per-quantity/per-dataset instead of a single shared fixed domain. */
+  function profileValueToColor(value, range, out = new THREE.Color()) {
+    const span = range.max - range.min;
+    const t = span > 0 ? (value - range.min) / span : 0.5;
     const idx = Math.min(Math.max(Math.round(t * (profileLut.n_samples - 1)), 0), profileLut.n_samples - 1);
     const [r, g, b] = profileLut.rgb[idx];
     return out.setRGB(r, g, b);
@@ -96,15 +109,35 @@ export async function loadColorLuts() {
     return out.setRGB(r, g, b);
   }
 
-  /** mixing_type is a categorical MESA profile code (0=no_mixing,
-   * 1=convective_mixing, 2=overshoot_mixing, 3=semiconvective_mixing, ...
-   * see mixing_palette.json's own "names" array for the full list) -
-   * same discrete-lookup idiom as chemIdToColor above, not a gradient. */
-  function mixingIdToColor(mixingTypeId, out = new THREE.Color()) {
-    const idx = Math.min(Math.max(Math.round(mixingTypeId), 0), mixingPalette.rgb.length - 1);
-    const [r, g, b] = mixingPalette.rgb[idx];
+  /** mixing_type is a categorical MESA profile code, but which integer
+   * means what CHANGED at MESA release r15140 (e.g. code 2 is
+   * "softened convective mixing" pre-r15140 but "overshoot mixing"
+   * post-r15140) - so unlike chemIdToColor above, this needs to know
+   * WHICH of mixing_palette.json's two tables applies to the bundle this
+   * value came from. `tableName`: the bundle manifest's own
+   * "mixing_type_table" ("pre_r15140" or "post_r15140" - see
+   * DataPrepTulips3D.mixing_types), defaulting to "post_r15140" (every
+   * older bundle predating this manifest key is post_r15140 anyway).
+   * Each table's own `codes` array is contiguous (so direct index
+   * arithmetic works), but NOT necessarily 0-based - post_r15140 starts
+   * at -1 ("crystallized"). */
+  function mixingIdToColor(mixingTypeId, tableName, out = new THREE.Color()) {
+    const table = mixingPalette[tableName] ?? mixingPalette.post_r15140;
+    const idx = Math.min(Math.max(Math.round(mixingTypeId) - table.codes[0], 0), table.rgb.length - 1);
+    const [r, g, b] = table.rgb[idx];
     return out.setRGB(r, g, b);
   }
 
-  return { teffLut, profileLut, chemPalette, mixingPalette, teffToColor, profileValueToColor, chemIdToColor, mixingIdToColor };
+  /** Same table lookup as mixingIdToColor, but the "Energy & Mixing"
+   * profile mode's own marking pattern id (0 = no marking, see
+   * bake_color_luts.py's MIXING_PATTERN_BY_NAME) instead of a colour -
+   * that mode's fill colour is already the energy quantity, so the
+   * pattern alone distinguishes mixing categories there. */
+  function mixingIdToPattern(mixingTypeId, tableName) {
+    const table = mixingPalette[tableName] ?? mixingPalette.post_r15140;
+    const idx = Math.min(Math.max(Math.round(mixingTypeId) - table.codes[0], 0), table.pattern.length - 1);
+    return table.pattern[idx];
+  }
+
+  return { teffLut, profileLut, chemPalette, mixingPalette, teffToColor, profileValueToColor, chemIdToColor, mixingIdToColor, mixingIdToPattern };
 }

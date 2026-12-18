@@ -3,23 +3,12 @@ import { buildOuterSphereGeometry } from "./starGeometry.js";
 import { createStarMaterial } from "./starMaterial.js";
 import { buildRocheLobeGeometry, updateRocheLobeGeometry } from "./rocheLobe.js";
 import { buildPotentialSurfaceGeometry, updatePotentialSurfaceGeometry } from "./potentialSurface.js";
-import { buildMassTransferParticles, updateMassTransferParticles } from "./massTransferParticles.js";
+import { buildMassTransferParticles, updateMassTransferParticles, MT_MAX_PARTICLES, mdotToParticleCount } from "./massTransferParticles.js";
 import { applyRadialScale } from "./radialScale.js";
 import { markBloomed, disposeObject3D } from "./sceneSetup.js";
 import { arrayMax } from "./utils.js";
 import { makeRotationArrow, updateRotationArrowLength } from "./rotationArrow.js";
-
-const MT_MAX_PARTICLES = 600; // Ben: "make the particle flow a bit more dense" (was 300)
-// Fixed physical thresholds (log10 Msun/yr), not derived from this
-// dataset's own range - genuine Roche-lobe-overflow mass transfer in a
-// close binary typically spans roughly this range; ambient stellar-wind
-// mass loss (well below MIN) isn't the kind of "mass transfer" this
-// feature is meant to visualise, so it correctly shows zero particles
-// for that. Same role MASS_TRANSFER_MDOT_THRESHOLD plays in the Blender
-// addon, just as a continuous ramp instead of a single hard cutoff -
-// Ben: "Link the amount of particles to the mass transfer rate".
-const MT_LOG_MDOT_MIN = -9.5;
-const MT_LOG_MDOT_MAX = -5.0;
+import { makeRadiusAxis } from "./radiusAxis.js";
 
 // Schwarzschild radius R_s = 2GM/c^2 of a MESA point-mass companion (a
 // real binary component with no stellar model of its own - almost always
@@ -31,12 +20,25 @@ const MT_LOG_MDOT_MAX = -5.0;
 // nominal), giving this ratio. Genuinely tiny next to a real star's own
 // radius (a 10 Msun black hole is ~30 km, vs. tens-to-hundreds of Rsun for
 // the real donor) - that's physically correct, not a bug.
-const SCHWARZSCHILD_RSUN_PER_MSUN = 2.9533 / 695700;
+export const SCHWARZSCHILD_RSUN_PER_MSUN = 2.9533 / 695700;
 
-function mdotToParticleCount(logMdot) {
-  if (logMdot === undefined || !Number.isFinite(logMdot)) return 0;
-  const frac = (logMdot - MT_LOG_MDOT_MIN) / (MT_LOG_MDOT_MAX - MT_LOG_MDOT_MIN);
-  return Math.round(Math.max(0, Math.min(1, frac)) * MT_MAX_PARTICLES);
+/** The Schwarzschild radius (Rsun) of a MESA point-mass companion at
+ * mesh slot `slotNr` (1 or 2), at the given frame - a plain function of
+ * (bundle, slotNr, frame) with no BinaryView instance needed, reading
+ * that slot's own mass straight off `star_${slotNr}_mass`, one of the
+ * universal data_t fields present regardless of which star number is
+ * the point mass (MESA's binary module tracks both stars' masses even
+ * when one has no stellar model of its own - see BinaryView's own
+ * sharedBundle docstring). Falls back to a tiny (not zero - a zero
+ * mesh scale/plotted radius is a degenerate, not just small, value)
+ * default if that mass is ever missing. Exported (not just this
+ * class's own private _pointMassRadiusRsun, which just delegates here)
+ * so main.js's Radius diagram can compute the same quantity directly
+ * against whichever bundle it needs (not necessarily the one actually
+ * driving the live 3D view - Ben: "always use the Model Number data"). */
+export function pointMassRadiusRsun(bundle, slotNr, frame) {
+  const m = bundle.getDataT(`star_${slotNr}_mass`)?.[frame];
+  return m !== undefined && m > 0 ? SCHWARZSCHILD_RSUN_PER_MSUN * m : 1e-6;
 }
 
 const ORBIT_PATH_SEGMENTS = 128;
@@ -311,6 +313,16 @@ export class BinaryView {
     // immediately after being written.
     this._mtDonorColor = new THREE.Color();
     this._mtAccretorColor = new THREE.Color();
+    // Scratch THREE.Vector3 objects, reused every frame (see update()'s
+    // own star1Pos/star2Pos/originPos/l1Pos/l2Pos/l3Pos) - same reasoning
+    // as the Color scratch objects above, just missed when those world-
+    // position reads were added.
+    this._star1Pos = new THREE.Vector3();
+    this._star2Pos = new THREE.Vector3();
+    this._originPos = new THREE.Vector3();
+    this._l1Pos = new THREE.Vector3();
+    this._l2Pos = new THREE.Vector3();
+    this._l3Pos = new THREE.Vector3();
 
     this.useTeffColoring = true;
 
@@ -338,6 +350,33 @@ export class BinaryView {
     if (this.rotArrow1) this.group.add(this.rotArrow1);
     if (this.rotArrow2) this.group.add(this.rotArrow2);
     this.showRotationArrows = false;
+
+    // RADIUS AXES - one per star, a fixed vertical ruler sized to that
+    // star's own maximum physical radius across the WHOLE run (see
+    // radiusAxis.js's own docstring; same feature as ProfileView's own
+    // identical axis) - a real star's own max r_max_rsun, or a point-mass
+    // companion's own max Schwarzschild radius (mirroring
+    // pointMassRadiusRsun's formula, just over the whole mass history
+    // rather than one frame, since the max radius is reached at the max
+    // mass for that linear relationship). Built with the EXACT same
+    // RSUN transform (applyRadialScale(v, "RSUN", false) * userScale)
+    // the stars' own meshes use below - BinaryView's radial scale is
+    // always locked to RSUN (see this class's own docstring), so unlike
+    // ProfileView there's no per-mode rebuild needed, but using the same
+    // named transform (rather than a separately-hardcoded `v * userScale`)
+    // keeps the two visibly tied together rather than relying on them
+    // just happening to currently compute the same thing.
+    const maxRsun1 = this.star1.isPointMass
+      ? Math.max(arrayMax(this.sharedBundle.getDataT("star_1_mass") ?? []) * SCHWARZSCHILD_RSUN_PER_MSUN, 1e-6)
+      : Math.max(arrayMax(this.b1?.getArray("r_max_rsun") ?? []), 1e-6);
+    const maxRsun2 = this.star2.isPointMass
+      ? Math.max(arrayMax(this.sharedBundle.getDataT("star_2_mass") ?? []) * SCHWARZSCHILD_RSUN_PER_MSUN, 1e-6)
+      : Math.max(arrayMax(this.b2?.getArray("r_max_rsun") ?? []), 1e-6);
+    const axisToScene = (v) => applyRadialScale(v, "RSUN", false) * this.userScale;
+    this.radiusAxis1 = makeRadiusAxis(maxRsun1, axisToScene, "R☉");
+    this.radiusAxis2 = makeRadiusAxis(maxRsun2, axisToScene, "R☉");
+    this.group.add(this.radiusAxis1, this.radiusAxis2);
+    this.showRadiusAxes = false;
 
     // "Rotate Around CM" (Ben: "let the two stars rotate around the
     // CM... rotating the whole binary system around the origin") -
@@ -369,8 +408,9 @@ export class BinaryView {
     }
     this.rotateAroundCM = false;
     // Fixed, not user-adjustable (Ben: keep it "as is default now" and
-    // drop the slider) - matches Blender's own rotationSpeed default.
-    this.ROTATION_SPEED = 0.1;
+    // drop the slider) - originally matched Blender's own rotationSpeed
+    // default (0.1), halved per Ben's own follow-up ("a bit too fast").
+    this.ROTATION_SPEED = 0.05;
     this._rebuildRotationCumArray();
   }
 
@@ -421,17 +461,9 @@ export class BinaryView {
 
   /** The Schwarzschild radius (Rsun) of the point-mass companion at mesh
    * SLOT `slotNr` (1 or 2 - whichever this.pointMassIndex names), at the
-   * given frame - see SCHWARZSCHILD_RSUN_PER_MSUN's own comment. Reads
-   * that slot's own mass straight off `star_${slotNr}_mass`, one of the
-   * universal data_t fields this.sharedBundle always has (see this
-   * class's own docstring) - present regardless of which star number is
-   * the point mass, since MESA's binary module tracks both stars' masses
-   * even when one has no stellar model of its own. Falls back to a tiny
-   * (not zero - a zero mesh scale is a degenerate, not just small,
-   * geometry) default if that mass is ever missing for some reason. */
+   * given frame - see pointMassRadiusRsun's own docstring. */
   _pointMassRadiusRsun(slotNr, frame) {
-    const m = this.sharedBundle.getDataT(`star_${slotNr}_mass`)?.[frame];
-    return m !== undefined && m > 0 ? SCHWARZSCHILD_RSUN_PER_MSUN * m : 1e-6;
+    return pointMassRadiusRsun(this.sharedBundle, slotNr, frame);
   }
 
   // Rotation arrows now built via rotationArrow.js's shared
@@ -446,6 +478,12 @@ export class BinaryView {
     this.showRotationArrows = v;
     if (this.rotArrow1) this.rotArrow1.visible = v;
     if (this.rotArrow2) this.rotArrow2.visible = v;
+  }
+
+  setShowRadiusAxes(v) {
+    this.showRadiusAxes = v;
+    this.radiusAxis1.visible = v;
+    this.radiusAxis2.visible = v;
   }
 
   setRocheLobesVisible(v) {
@@ -515,6 +553,28 @@ export class BinaryView {
     const starRadius2 = applyRadialScale(rMax2, "RSUN", false) * this.userScale;
     this.star1.mesh.scale.setScalar(starRadius1);
     this.star2.mesh.scale.setScalar(starRadius2);
+
+    // Radius axes - anchored at each star's own current centre, offset
+    // sideways by a multiple of its CURRENT on-screen radius (not the
+    // axis's own fixed, maximum-radius length) just enough to clear the
+    // star mesh at any frame. Offset along +X (not Y) - both stars sit
+    // on the X axis (star1 at -X, star2 at +X), so a viewer looking
+    // ORTHOGONAL to that star-star line (i.e. face-on, from off the X
+    // axis - the natural way to actually see both stars side by side
+    // rather than one eclipsing the other) sees world X as the left-
+    // right screen axis - Ben: "put the two axis on the left of the
+    // stars when you look orthogonal to the line connecting the two
+    // stars". A single fixed WORLD direction (not a per-star mirrored
+    // "outer side") on purpose, since "the left" is one shared screen
+    // direction from that one viewpoint, not a property of each star
+    // individually. +X (not -X) confirmed empirically by rendering from
+    // exactly that orthogonal viewpoint (camera on the Y axis looking at
+    // the origin, +Z up) and checking which side each axis actually
+    // landed on - from there, +X renders as screen-LEFT (e.g. star2,
+    // further +X than star1, renders on the left; a -X offset put each
+    // axis on the wrong, outward side instead).
+    this.radiusAxis1.position.set(x1 + starRadius1 * 1.3, 0, 0);
+    this.radiusAxis2.position.set(x2 + starRadius2 * 1.3, 0, 0);
 
     const logTeff1 = this.star1.isPointMass ? undefined : this.b1.getDataT("logTeff")?.[frame];
     const logTeff2 = this.star2.isPointMass ? undefined : this.b2.getDataT("logTeff")?.[frame];
@@ -681,12 +741,16 @@ export class BinaryView {
     // otherwise pick up this rotation (the same stale-matrix gotcha
     // documented in main.js's fitCameraToScene).
     this.group.updateMatrixWorld(true);
-    const star1Pos = this.star1.mesh.getWorldPosition(new THREE.Vector3());
-    const star2Pos = this.star2.mesh.getWorldPosition(new THREE.Vector3());
-    const originPos = this.originMarker.getWorldPosition(new THREE.Vector3());
-    const l1Pos = this.lPointsEnabled ? this.l1Marker.getWorldPosition(new THREE.Vector3()) : undefined;
-    const l2Pos = this.lPointsEnabled ? this.l2Marker.getWorldPosition(new THREE.Vector3()) : undefined;
-    const l3Pos = this.lPointsEnabled ? this.l3Marker.getWorldPosition(new THREE.Vector3()) : undefined;
+    // Reused scratch Vector3s (see constructor), not `new THREE.Vector3()`
+    // per call - this runs every frame, and the result is only ever read
+    // synchronously in this same tick (by updateFrame()'s label-overlay
+    // code below), never retained across frames.
+    const star1Pos = this.star1.mesh.getWorldPosition(this._star1Pos);
+    const star2Pos = this.star2.mesh.getWorldPosition(this._star2Pos);
+    const originPos = this.originMarker.getWorldPosition(this._originPos);
+    const l1Pos = this.lPointsEnabled ? this.l1Marker.getWorldPosition(this._l1Pos) : undefined;
+    const l2Pos = this.lPointsEnabled ? this.l2Marker.getWorldPosition(this._l2Pos) : undefined;
+    const l3Pos = this.lPointsEnabled ? this.l3Marker.getWorldPosition(this._l3Pos) : undefined;
 
     return {
       // worldRadius is the star's radius in the SAME scene/world units as

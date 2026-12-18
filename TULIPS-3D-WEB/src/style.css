@@ -217,6 +217,36 @@ html, body, #app {
 
 #canvas-container canvas { display: block; }
 
+/* Always live inside #canvas-container (position:relative, see above),
+ * never inside the sidebars themselves - a button that hides its OWN
+ * panel would have no way to be clicked again to bring it back. Fixed
+ * at the canvas's own left/right edge, so each stays exactly where a
+ * user expects it regardless of whether that side's sidebar is
+ * currently shown or hidden. z-index above the three.js canvas, which
+ * is a plain position:static sibling with no stacking context of its
+ * own, so these would otherwise risk painting underneath it. */
+.sidebar-toggle {
+  position: absolute;
+  top: 12px;
+  z-index: 10;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  opacity: 0.75;
+}
+.sidebar-toggle:hover { opacity: 1; border-color: var(--accent); }
+.sidebar-toggle-left { left: 12px; }
+.sidebar-toggle-right { right: 12px; }
+
 .sidebar {
   width: 300px;
   flex-shrink: 0;
@@ -256,6 +286,16 @@ html, body, #app {
   font-size: 0.85rem;
   margin-bottom: 6px;
   cursor: pointer;
+}
+
+/* Shown in place of #time-scale-select when the loaded data only has one
+   time_scale_type to begin with - nothing to choose, but still worth
+   saying which one it is. Same box/padding as the select it replaces, just
+   non-interactive. */
+#time-scale-label {
+  padding: 7px 8px;
+  font-size: 0.85rem;
+  color: var(--muted);
 }
 
 select, input[type="file"], button {
@@ -357,6 +397,21 @@ input[type="range"] { width: 100%; }
   border-radius: 2px;
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.15);
+}
+/* "Energy & Mixing" legend's marking-pattern icons (see
+ * profileColorLegend.js's buildPatternSwatchGrid) - a canvas, not a plain
+ * colour span, so override the fixed 10x10 box size with its own
+ * (slightly wider, to fit a legible hatch) intrinsic canvas size. */
+.color-legend-pattern-icon {
+  width: 28px;
+  height: 20px;
+}
+/* "Energy & Mixing" legend's mixing-marking swatch grid - sits right
+ * below the energy gradient bar's own units caption (see
+ * profileColorLegend.js's "__energy_mixing__" branch), which otherwise
+ * reads as cramped against it. */
+.color-legend-pattern-section {
+  margin-top: 18px;
 }
 #profile-color-legend[data-tooltip] { cursor: help; }
 

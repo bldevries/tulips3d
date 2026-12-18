@@ -5,12 +5,15 @@ import {
   updatePieFaceGeometry,
   makeProfileSampler,
   makeChemSampler,
+  profileValueRange,
 } from "./starGeometry.js";
 import { createStarMaterial } from "./starMaterial.js";
+import { createEnergyMixingMaterial } from "./energyMixingMaterial.js";
 import { applyProfileRadialScale } from "./radialScale.js";
 import { markBloomed, disposeObject3D } from "./sceneSetup.js";
 import { arrayMax } from "./utils.js";
 import { makeRotationArrow, updateRotationArrowLength } from "./rotationArrow.js";
+import { makeRadiusAxis } from "./radiusAxis.js";
 import { bilinearSample2D } from "./bundleLoader.js";
 
 const R_SEGMENTS = 48;
@@ -23,10 +26,18 @@ const WEDGE_ANGLE = Math.PI / 6; // 30 degrees, matching the addon's own default
  * chemical composition) is currently selected - the direct ThreeJS
  * equivalent of tulips3dGeometrySimple.make_star_pie. */
 export class ProfileView {
-  constructor(scene, bundle, luts) {
+  /** `axisSideSign`: which side (local +Y or -Y) the radius axis sits on
+   * (see this.radiusAxis below) - only ever -1 for a plain single-star
+   * load; BinaryProfileView passes +1 for its second wedge, so each of
+   * its two side-by-side wedges' axis points AWAY from the other instead
+   * of both pointing the same fixed world direction and colliding once
+   * shifted next to each other (same "x_sign flip needed for star 2"
+   * idiom as the Roche lobe geometry elsewhere in this project). */
+  constructor(scene, bundle, luts, axisSideSign = -1) {
     this.scene = scene;
     this.bundle = bundle;
     this.luts = luts;
+    this.axisSideSign = axisSideSign;
 
     this.group = new THREE.Group();
     scene.add(this.group);
@@ -51,10 +62,17 @@ export class ProfileView {
       vertexColors: true,
       side: THREE.DoubleSide,
     });
+    // "Energy & Mixing" mode's own material (see energyMixingMaterial.js)
+    // - stateless (no per-mesh uniforms), so both pie faces can safely
+    // share the one instance rather than needing a clone each like
+    // pieMaterial above.
+    this.energyMixingMaterial = createEnergyMixingMaterial();
+    this.pieMaterial1 = pieMaterial;
+    this.pieMaterial2 = pieMaterial.clone();
     this.pieGeo1 = buildPieFaceGeometry(R_SEGMENTS, THETA_SEGMENTS);
     this.pieGeo2 = buildPieFaceGeometry(R_SEGMENTS, THETA_SEGMENTS);
-    this.pieMesh1 = new THREE.Mesh(this.pieGeo1, pieMaterial);
-    this.pieMesh2 = new THREE.Mesh(this.pieGeo2, pieMaterial.clone());
+    this.pieMesh1 = new THREE.Mesh(this.pieGeo1, this.pieMaterial1);
+    this.pieMesh2 = new THREE.Mesh(this.pieGeo2, this.pieMaterial2);
     this.pieMesh2.rotation.z = WEDGE_ANGLE;
     this.group.add(this.pieMesh1, this.pieMesh2);
 
@@ -98,13 +116,100 @@ export class ProfileView {
     this.radialMode = "MASS";
     this.userScale = 1.0;
     this.showArrow = false;
+
+    // Radius axis (see radiusAxis.js's own docstring) - a fixed vertical
+    // ruler beside the wedge, sized to this star's own maximum extent
+    // across the WHOLE run under the CURRENT radial mode, not the
+    // current frame's - rebuilt (not just repositioned) by
+    // _rebuildRadiusAxis() below whenever radialMode changes, since its
+    // own quantity/units/tick layout depend on that mode.
+    this.showRadiusAxis = false;
+    this.radiusAxis = null;
+    this._rebuildRadiusAxis();
+
+    // labelIdx -> {min, max}, see getColorRange() below - a full-dataset
+    // scan is wasted work to repeat every animation frame, so each
+    // label's real range is computed once and kept here for this view's
+    // lifetime (a fresh ProfileView is always created for a newly
+    // loaded bundle, so there's no staleness risk from caching).
+    this._profileRangeCache = new Map();
+    // Set externally by BinaryProfileView to a range COMBINING both
+    // stars' own data, so the one shared legend/colour scale in binary
+    // Profile mode actually describes both wedges - see
+    // BinaryProfileView._syncColorRange. null (the default) means "use
+    // this view's own data range", the right behaviour for a plain
+    // single-star load.
+    this._colorRangeOverride = null;
   }
 
   get profLabels() { return this.bundle.manifest.prof_labels; }
 
   setColorMode(mode) { this.colorMode = mode; }
-  setRadialMode(mode) { this.radialMode = mode; }
+  setRadialMode(mode) { this.radialMode = mode; this._rebuildRadiusAxis(); }
+
+  /** (Re)builds this.radiusAxis for the CURRENT radialMode - Ben: "make
+   * the radial axis the same scale as the selected radial scale" - so
+   * unlike everything else built once in the constructor, this needs to
+   * re-run on every setRadialMode() call too, not just at load: Mass
+   * mode plots enclosed mass (Msun), not radius at all, so its own
+   * maximum extent and the transform mapping it to scene units are both
+   * entirely different from Rsun/LogR mode's. Using the star's own exact
+   * transform (applyProfileRadialScale) - rather than a separate always-
+   * Rsun path - is also what fixes a real bug a user reported in the
+   * earlier always-Rsun version: Mass mode's on-screen size is a
+   * completely different NUMBER than the true physical Rsun size (e.g.
+   * ~11 for an 11 Msun star's enclosed mass vs ~1000 Rsun for its real
+   * giant-phase radius), so building the axis in Rsun regardless of mode
+   * put it on a different number line than the Mass-scaled star right
+   * next to it - sending it rendering far away instead of beside the
+   * star. */
+  _rebuildRadiusAxis() {
+    if (this.radiusAxis) { this.group.remove(this.radiusAxis); disposeObject3D(this.radiusAxis); }
+    const m = this.bundle.manifest;
+    let maxRaw, caption;
+    if (this.radialMode === "MASS" && this.massProfileIndex >= 0) {
+      // Max, across every frame, of the mass profile's own OUTER
+      // (rFrac=1) raw value - same source/indexing as
+      // starGeometry.outerRadiusSeriesForBundle's own MASS branch, just
+      // reduced to one number instead of a per-frame series.
+      const tRes = m.t_resolution, rRes = m.r_resolution;
+      maxRaw = 0;
+      for (let f = 0; f < tRes; f++) {
+        const v = this.profTR[(this.massProfileIndex * tRes + f) * rRes + (rRes - 1)];
+        if (v > maxRaw) maxRaw = v;
+      }
+      caption = "M☉";
+    } else {
+      maxRaw = arrayMax(this.rMaxRsun);
+      caption = "R☉";
+    }
+    this.radiusAxis = makeRadiusAxis(maxRaw, (v) => applyProfileRadialScale(v, this.radialMode) * this.userScale, caption);
+    this.radiusAxis.visible = this.showRadiusAxis;
+    this.group.add(this.radiusAxis);
+  }
+  setColorRangeOverride(range) { this._colorRangeOverride = range; }
+
+  /** The actual {min, max} to colour `colorMode` against - this view's
+   * own data (cached per label, see constructor), or the shared override
+   * BinaryProfileView installs for its two wedges. Returns null for
+   * "mixing_type"/"__chem__" (discrete palettes, no gradient range
+   * applies) or an unknown colorMode. "__energy_mixing__" shares "en"'s
+   * own range/cache entry - it colours by the exact same energy quantity,
+   * just with mixing-type marking drawn on top (see update() below). */
+  getColorRange(colorMode) {
+    if (colorMode === "mixing_type" || colorMode === "__chem__") return null;
+    if (this._colorRangeOverride) return this._colorRangeOverride;
+    const effectiveLabel = colorMode === "__energy_mixing__" ? "en" : colorMode;
+    const labelIdx = this.profLabels.indexOf(effectiveLabel);
+    if (labelIdx < 0) return null;
+    if (!this._profileRangeCache.has(labelIdx)) {
+      const m = this.bundle.manifest;
+      this._profileRangeCache.set(labelIdx, profileValueRange(this.profTR, labelIdx, m.t_resolution, m.r_resolution));
+    }
+    return this._profileRangeCache.get(labelIdx);
+  }
   setShowArrow(v) { this.rotationArrow.visible = v; this.showArrow = v; }
+  setShowRadiusAxis(v) { this.radiusAxis.visible = v; this.showRadiusAxis = v; }
 
   /** Raw (pre radial-scale-transform) radius at a given fractional
    * radius, in whatever unit the current colour-independent radial
@@ -153,6 +258,9 @@ export class ProfileView {
       applyProfileRadialScale(this._rawRadiusAtFrac(frame, rFrac), this.radialMode) * this.userScale;
 
     let colorAtFrac;
+    let patternAtFrac;
+    const isEnergyMixing = this.colorMode === "__energy_mixing__"
+      && m.prof_labels.includes("en") && m.prof_labels.includes("mixing_type");
     if (this.colorMode === "__chem__" && this.chemAbun) {
       const chemSampler = makeChemSampler(this.chemAbun, nTheta, rRes, frame);
       colorAtFrac = (rFrac, thetaFrac, out) => this.luts.chemIdToColor(chemSampler(rFrac, thetaFrac), out);
@@ -163,18 +271,62 @@ export class ProfileView {
       // every other profile scalar in the else branch.
       const labelIdx = m.prof_labels.indexOf("mixing_type");
       const sampler = makeProfileSampler(this.profTR, labelIdx, m.t_resolution, rRes, frame);
-      colorAtFrac = (rFrac, _thetaFrac, out) => this.luts.mixingIdToColor(sampler(rFrac), out);
+      const mixingTable = m.mixing_type_table ?? "post_r15140";
+      colorAtFrac = (rFrac, _thetaFrac, out) => this.luts.mixingIdToColor(sampler(rFrac), mixingTable, out);
+    } else if (isEnergyMixing) {
+      // Fills exactly like the plain "en" gradient mode, then ALSO marks
+      // (via the ShaderMaterial swapped in below) which mixing-type zone
+      // each radius falls in - the direct equivalent of the reference
+      // diagram's filled energy contours with hatched mixing-zone
+      // overlays.
+      const enIdx = m.prof_labels.indexOf("en");
+      const enSampler = makeProfileSampler(this.profTR, enIdx, m.t_resolution, rRes, frame);
+      const range = this.getColorRange("__energy_mixing__") ?? { min: 0, max: 1 };
+      colorAtFrac = (rFrac, _thetaFrac, out) => this.luts.profileValueToColor(enSampler(rFrac), range, out);
+
+      const mixIdx = m.prof_labels.indexOf("mixing_type");
+      const mixSampler = makeProfileSampler(this.profTR, mixIdx, m.t_resolution, rRes, frame);
+      const mixingTable = m.mixing_type_table ?? "post_r15140";
+      patternAtFrac = (rFrac) => this.luts.mixingIdToPattern(mixSampler(rFrac), mixingTable);
     } else {
       const labelIdx = m.prof_labels.indexOf(this.colorMode);
       const sampler = makeProfileSampler(this.profTR, labelIdx < 0 ? 0 : labelIdx, m.t_resolution, rRes, frame);
-      colorAtFrac = (rFrac, _thetaFrac, out) => this.luts.profileValueToColor(sampler(rFrac), out);
+      const range = this.getColorRange(this.colorMode) ?? { min: 0, max: 1 };
+      colorAtFrac = (rFrac, _thetaFrac, out) => this.luts.profileValueToColor(sampler(rFrac), range, out);
     }
 
-    updatePieFaceGeometry(this.pieGeo1, R_SEGMENTS, THETA_SEGMENTS, radiusAtFrac, colorAtFrac);
-    updatePieFaceGeometry(this.pieGeo2, R_SEGMENTS, THETA_SEGMENTS, radiusAtFrac, colorAtFrac);
+    // Only "Energy & Mixing" needs the hatch-pattern ShaderMaterial -
+    // every other mode keeps the plain per-vertex-colour MeshBasicMaterial
+    // (see constructor's own comment on why marking needs a dedicated
+    // material).
+    this.pieMesh1.material = isEnergyMixing ? this.energyMixingMaterial : this.pieMaterial1;
+    this.pieMesh2.material = isEnergyMixing ? this.energyMixingMaterial : this.pieMaterial2;
+
+    updatePieFaceGeometry(this.pieGeo1, R_SEGMENTS, THETA_SEGMENTS, radiusAtFrac, colorAtFrac, patternAtFrac);
+    updatePieFaceGeometry(this.pieGeo2, R_SEGMENTS, THETA_SEGMENTS, radiusAtFrac, colorAtFrac, patternAtFrac);
 
     const outerRadius = radiusAtFrac(1.0);
     this.outerMesh.scale.setScalar(outerRadius);
+    // Normalizes the "Energy & Mixing" shader's flat-plane pattern tiling
+    // to this frame's own current outer radius (see
+    // energyMixingMaterial.js) - keeps the marking's physical cell size a
+    // consistent fraction of the star's size however much the star
+    // grows/shrinks over the run, or however differently MASS/RSUN/LOGR
+    // mode scales it.
+    this.energyMixingMaterial.uniforms.uOuterRadius.value = outerRadius || 1;
+    // Offset sideways by a multiple of the star's CURRENT on-screen size
+    // (outerRadius - the exact same scene-unit number outerMesh.scale
+    // was just set to above) - now that the axis itself is built in that
+    // same per-mode scene-unit system (see _rebuildRadiusAxis), this is
+    // guaranteed to clear the actual rendered wedge/crust at any frame,
+    // in any radial mode, with no risk of the two disagreeing about
+    // units (an earlier version offset by the star's true Rsun size
+    // instead, which - while the axis was still being built in a
+    // DIFFERENT always-Rsun system - could be smaller than the Mass- or
+    // LogR-scaled mesh's actual on-screen radius, letting the axis sit
+    // inside the star instead of beside it).
+    const physicalOuterRsun = this._physicalRadiusRsunAtFrac(frame, 1.0);
+    this.radiusAxis.position.y = this.axisSideSign * outerRadius * 1.3;
 
     const logTeff = this.bundle.getDataT("logTeff");
     if (logTeff) this.luts.teffToColor(logTeff[frame], this.starMaterial.uniforms.uColor.value);
@@ -228,7 +380,7 @@ export class ProfileView {
       logTeff: logTeff?.[frame],
       // Always the TRUE physical size, independent of radialMode - for
       // the info panel (see _physicalRadiusRsunAtFrac's own docstring).
-      outerRadiusRsun: this._physicalRadiusRsunAtFrac(frame, 1.0),
+      outerRadiusRsun: physicalOuterRsun,
       // The star's CURRENT on-screen size (same number as
       // this.outerMesh.scale.x) - in MASS or LOGR mode this can be a
       // very different NUMBER than outerRadiusRsun above (e.g. ~11 for

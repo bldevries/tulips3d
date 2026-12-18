@@ -36,7 +36,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "DataPrepTulips3D"))
-from DataPrepTulips3D import blackbody, colormodels
+from DataPrepTulips3D import blackbody, colormodels, mixing_types
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "public", "luts")
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -102,42 +102,89 @@ with open(os.path.join(OUT_DIR, "chem_palette.json"), "w") as f:
     json.dump({"rgba": CMAP_RGBA}, f)
 print(f"Wrote chem_palette.json ({len(CMAP_RGBA)} species colours)")
 
-# --- 4. Mixing-type discrete palette (Ben: "the MESA data also contains
-# mixing data (convection, overshooting, etc.) ... add a profile view
-# ... that shows the different mixings in the model") ---
-# Index = MESA's own mixing_type profile-column code (fixed since MESA
-# r15140 - see mesa_data_interp.py's loadMesaData docstring for the full
-# derivation/source). Hand-picked, maximally distinct hues rather than a
-# sampled colormap (there's no natural ordering between mixing TYPES to
-# gradient across, unlike the Teff/profile-scalar LUTs above) - re-tuned
-# TWICE (Ben: "use clearly distinct colors for the different mixings",
-# then specifically "give convective and minimum clearly different
-# colors" - the first re-tune's cyan minimum_mixing still read as "a
-# shade of" convective_mixing's blue at a glance). Each of the 7 common
-# categories (everything except minimum/anonymous/leftover_convective/
-# phase_separation, which are rare edge-case codes) gets its own
-# canonical hue (blue/green/yellow/purple/orange/red); the 4 rare ones
-# are placed in the gaps between those, as far from every common hue -
-# and from each other - as the remaining hue-wheel room allows, so even
-# a dataset that happens to hit one of them stays legible.
-MIXING_NAMES = [
-    "no_mixing", "convective_mixing", "overshoot_mixing", "semiconvective_mixing",
-    "thermohaline_mixing", "rotation_mixing", "rayleigh_taylor_mixing", "minimum_mixing",
-    "anonymous_mixing", "leftover_convective_mixing", "phase_separation_mixing",
-]
-MIXING_RGB = [
-    (0.18, 0.18, 0.20),  # no_mixing - recessive dark gray
-    (0.17, 0.49, 0.93),  # convective_mixing - blue (hue 215)
-    (0.14, 0.77, 0.35),  # overshoot_mixing - green (hue 140)
-    (0.96, 0.89, 0.15),  # semiconvective_mixing - yellow (hue 55)
-    (0.64, 0.28, 0.82),  # thermohaline_mixing - purple (hue 280)
-    (0.96, 0.55, 0.15),  # rotation_mixing - orange (hue 30)
-    (0.88, 0.12, 0.19),  # rayleigh_taylor_mixing - red (hue 355)
-    (0.41, 0.88, 0.12),  # minimum_mixing - lime/chartreuse (hue 97) - far from both blue and green
-    (0.88, 0.32, 0.72),  # anonymous_mixing - pink (hue 317)
-    (0.18, 0.72, 0.69),  # leftover_convective_mixing - teal (hue 177)
-    (0.54, 0.16, 0.29),  # phase_separation_mixing - maroon (hue 340, dark)
-]
+# --- 4. Mixing-type discrete palette(s) (Ben: "the MESA data also
+# contains mixing data (convection, overshooting, etc.) ... add a profile
+# view ... that shows the different mixings in the model") ---
+# MESA's own mixing_type integer-code numbering for this column CHANGED
+# at release r15140 - DataPrepTulips3D.mixing_types.MIXING_TYPES (copied
+# directly from MESA's own const/public/const_def.f90) is the single
+# source of truth for both tables, imported here rather than duplicated.
+# Colours are assigned ONCE per canonical semantic name - not per raw
+# integer code - so e.g. "convective mixing" is the same blue whether it
+# came from an old or new MESA run, even where the raw codes differ
+# between tables (e.g. "overshoot mixing" is code 3 pre-r15140 but code 2
+# post-r15140); each table's own {codes, names, rgb} triple below is then
+# built by looking up that one shared colour per name. Hand-picked,
+# maximally distinct hues rather than a sampled colormap (no natural
+# ordering between mixing TYPES to gradient across) - re-tuned TWICE on
+# real feedback (Ben: "use clearly distinct colors for the different
+# mixings", then specifically "give convective and minimum clearly
+# different colors" - the first re-tune's cyan minimum_mixing still read
+# as "a shade of" convective_mixing's blue at a glance). Two more hues
+# added here for the two names that exist in only one table
+# ("softened convective mixing": pre-r15140 only; "crystallized":
+# post-r15140 only), placed to stay maximally distinct from every hue
+# already in use.
+def _canon(name):
+    return name.replace("-", " ").replace(" ", "_")
+
+MIXING_COLOR_BY_NAME = {
+    "no_mixing": (0.18, 0.18, 0.20),  # recessive dark gray
+    "convective_mixing": (0.17, 0.49, 0.93),  # blue (hue 215)
+    "softened_convective_mixing": (0.42, 0.62, 0.95),  # pale/soft blue (hue 222) - a "softened" variant of convective_mixing's own hue; pre-r15140 only
+    "overshoot_mixing": (0.14, 0.77, 0.35),  # green (hue 140)
+    "semiconvective_mixing": (0.96, 0.89, 0.15),  # yellow (hue 55)
+    "thermohaline_mixing": (0.64, 0.28, 0.82),  # purple (hue 280)
+    "rotation_mixing": (0.96, 0.55, 0.15),  # orange (hue 30)
+    "rayleigh_taylor_mixing": (0.88, 0.12, 0.19),  # red (hue 355)
+    "minimum_mixing": (0.41, 0.88, 0.12),  # lime/chartreuse (hue 97) - far from both blue and green
+    "anonymous_mixing": (0.88, 0.32, 0.72),  # pink (hue 317)
+    "leftover_convective_mixing": (0.18, 0.72, 0.69),  # teal (hue 177)
+    "phase_separation_mixing": (0.54, 0.16, 0.29),  # maroon (hue 340, dark)
+    "crystallized": (0.90, 0.95, 0.98),  # near-white/ice, deliberately NOT hue-coded like the rest (a solid, inert phase - not a mixing PROCESS at all); post-r15140 only
+}
+
+# Marking ("hatch") pattern id per canonical name, for the "Energy &
+# Mixing" profile mode (Ben: wants an option that colours by energy
+# generation/loss as normal, then marks the mixing-type zones on top -
+# matching the reference diagram's convective="o" dots / overshoot="x"
+# crosshatch hatching over a filled energy-generation colour). Unlike
+# MIXING_COLOR_BY_NAME above, this mode's fill colour is already taken by
+# the energy quantity, so the pattern alone is the only signal
+# distinguishing one mixing category from another here - ids are reused
+# across a few names that are unlikely to ever co-occur in one dataset
+# (e.g. "softened convective mixing" is pre-r15140-only, "leftover
+# convective mixing" post-r15140-only - they share id 1 with
+# "convective mixing" itself, consistent with all three being the same
+# physical process). 0 = no marking at all (deliberately unmarked, same
+# as the reference diagram leaving "no mixing" out of its legend
+# entirely).
+MIXING_PATTERN_BY_NAME = {
+    "no_mixing": 0,
+    "convective_mixing": 1,  # dots ("o")
+    "softened_convective_mixing": 1,
+    "overshoot_mixing": 2,  # crosshatch ("x")
+    "semiconvective_mixing": 3,  # diagonal "/"
+    "thermohaline_mixing": 4,  # diagonal "\"
+    "rotation_mixing": 5,  # horizontal "-"
+    "rayleigh_taylor_mixing": 6,  # vertical "|"
+    "minimum_mixing": 3,
+    "anonymous_mixing": 0,
+    "leftover_convective_mixing": 1,
+    "phase_separation_mixing": 6,
+    "crystallized": 0,
+}
+
+mixing_tables = {}
+for table_name, table in mixing_types.MIXING_TYPES.items():
+    by_code = sorted(((code, _canon(name)) for name, code in table.items()), key=lambda kv: kv[0])
+    codes = [c for c, _ in by_code]
+    names = [n for _, n in by_code]
+    rgb = [list(MIXING_COLOR_BY_NAME[n]) for n in names]
+    pattern = [MIXING_PATTERN_BY_NAME[n] for n in names]
+    mixing_tables[table_name] = {"codes": codes, "names": names, "rgb": rgb, "pattern": pattern}
+
 with open(os.path.join(OUT_DIR, "mixing_palette.json"), "w") as f:
-    json.dump({"names": MIXING_NAMES, "rgb": MIXING_RGB}, f)
-print(f"Wrote mixing_palette.json ({len(MIXING_RGB)} mixing-type colours)")
+    json.dump(mixing_tables, f)
+for table_name, table in mixing_tables.items():
+    print(f"Wrote mixing_palette.json[{table_name}] ({len(table['rgb'])} mixing-type colours, codes {table['codes'][0]}..{table['codes'][-1]})")

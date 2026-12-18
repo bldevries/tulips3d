@@ -7,11 +7,13 @@ import { renderInfoPanel, sciTex, fixedTex } from "./infoPanel.js";
 import { createSceneRig } from "./sceneSetup.js";
 import { ProfileView } from "./profileView.js";
 import { BinaryProfileView } from "./binaryProfileView.js";
-import { BinaryView } from "./binaryView.js";
+import { BinaryView, pointMassRadiusRsun } from "./binaryView.js";
+import { outerRadiusSeriesForBundle } from "./starGeometry.js";
 import { HRDiagram } from "./hrDiagram.js";
 import { CoreBurningDiagram } from "./coreBurningDiagram.js";
 import { MassTransferDiagram } from "./massTransferDiagram.js";
 import { RotationDiagram } from "./rotationDiagram.js";
+import { RadiusDiagram } from "./radiusDiagram.js";
 import { initTooltips } from "./tooltip.js";
 
 // Every tooltip target is static markup already in index.html (data-tooltip
@@ -23,13 +25,20 @@ const dropzone = document.getElementById("dropzone");
 const fileInput = document.getElementById("file-input");
 const viewerEl = document.getElementById("viewer");
 const canvasContainer = document.getElementById("canvas-container");
+const sidebarLeft = document.getElementById("sidebar-left");
+const sidebarRight = document.getElementById("sidebar-right");
+const toggleSidebarLeftBtn = document.getElementById("toggle-sidebar-left");
+const toggleSidebarRightBtn = document.getElementById("toggle-sidebar-right");
 const btnReload = document.getElementById("btn-reload");
+const logoHomeLink = document.getElementById("logo-home-link");
 const modeProfileBtn = document.getElementById("mode-profile");
 const modeBinaryBtn = document.getElementById("mode-binary");
 const timeScaleSection = document.getElementById("time-scale-section");
 const timeScaleSelect = document.getElementById("time-scale-select");
+const timeScaleLabel = document.getElementById("time-scale-label");
 const profileControls = document.getElementById("profile-controls");
 const binaryControls = document.getElementById("binary-controls");
+const starLabelsSection = document.getElementById("star-labels-section");
 const timeSlider = document.getElementById("time-slider");
 const btnPlay = document.getElementById("btn-play");
 const timeReadout = document.getElementById("time-readout");
@@ -37,6 +46,7 @@ const profileSelect = document.getElementById("profile-select");
 const radialScaleSelect = document.getElementById("radial-scale-select");
 const showRotationArrow = document.getElementById("show-rotation-arrow");
 const rotationArrowSection = document.getElementById("rotation-arrow-section");
+const showRadiusAxis = document.getElementById("show-radius-axis");
 const useTeffColoring = document.getElementById("use-teff-coloring");
 const showStarLabels = document.getElementById("show-star-labels");
 const rotateAroundCM = document.getElementById("rotate-around-cm");
@@ -51,6 +61,7 @@ const showOrigin = document.getElementById("show-origin");
 const showOrbitPaths = document.getElementById("show-orbit-paths");
 const showLPoints = document.getElementById("show-lpoints");
 const showRotationArrows = document.getElementById("show-rotation-arrows");
+const showRadiusAxes = document.getElementById("show-radius-axes");
 const infoPanel = document.getElementById("info-panel");
 const hrDiagramSection = document.getElementById("hr-diagram-section");
 const hrDiagram = new HRDiagram(document.getElementById("hr-diagram"));
@@ -60,6 +71,8 @@ const massTransferDiagramSection = document.getElementById("mass-transfer-diagra
 const massTransferDiagram = new MassTransferDiagram(document.getElementById("mass-transfer-diagram"));
 const rotationDiagramSection = document.getElementById("rotation-diagram-section");
 const rotationDiagram = new RotationDiagram(document.getElementById("rotation-diagram"));
+const radiusDiagramSection = document.getElementById("radius-diagram-section");
+const radiusDiagram = new RadiusDiagram(document.getElementById("radius-diagram"));
 const teffColorbar = document.getElementById("teff-colorbar");
 const profileColorLegend = document.getElementById("profile-color-legend");
 
@@ -76,7 +89,40 @@ const HR_COLOR_M2 = "#ff9d5c";
 // visually distinct on one shared axis.
 const ROTATION_COLOR_ORBITAL = "#8ee6a0";
 
+// radiusDiagram's own y-axis title, keyed by the active radial scale -
+// matches radialScaleSelect's own <option value="..."> values exactly
+// (see radialScale.js's own MASS/RSUN/LOGR modes) - Binary mode always
+// uses RSUN (it has no Radial Scale control of its own at all), see
+// updateRadiusTracks's own doc comment.
+const RADIUS_Y_AXIS_LATEX = {
+  MASS: "M\\ [M_\\odot]",
+  RSUN: "R\\ [R_\\odot]",
+  LOGR: "\\log_{10}(R / R_\\odot)",
+};
+
 let rig, luts;
+// Guards against two overlapping handleFiles() calls (e.g. clicking a
+// second example-bundle button, or dropping a file, while a previous
+// load is still downloading/unpacking) - both would otherwise mutate the
+// same rawBundles/profileView/binaryView/rig state concurrently, with
+// whichever call's microtasks happen to interleave last winning and the
+// other's dispose/rebuild calls potentially firing against objects the
+// "losing" call already tore down. Bumped by btnReload too, so a stale
+// in-flight load's eventual completion (it still has to actually finish
+// downloading/unpacking - no real network cancellation here) sees the
+// mismatch and exits quietly in handleFiles' own finally without
+// touching dropzone/viewer visibility or re-building views out from
+// under whatever the user did next.
+let isLoadingBundle = false;
+let loadGeneration = 0;
+
+function setBundleLoadingUIEnabled(enabled) {
+  fileInput.disabled = !enabled;
+  for (const btn of document.querySelectorAll("#standard-bundles button[data-url]")) {
+    btn.disabled = !enabled;
+  }
+}
+
 let mode = "profile"; // "profile" | "binary" - which VIEW is shown; independent of how many files are loaded
 let profileView = null; // ProfileView (1 file loaded) or BinaryProfileView (2 files, profileView.isBinary === true)
 let binaryView = null;
@@ -101,6 +147,20 @@ let isBinaryCapable = false;
 // bundle (the shape DataPrepTulips3D.web_export produces for this case -
 // there's only ever one real star's data to export at all); 0 otherwise.
 let pointMassCompanionIndex = 0;
+// Resolved from rawBundles exactly like b1/b2 (see applyTimeScaleSelection),
+// but ALWAYS at the "model_number" time_scale_type when the loaded data
+// has one, regardless of whatever timeScaleSelect currently says - the
+// sidebar diagrams (HR, Core Burning, Mass Transfer, Rotation, Radius)
+// read from these instead of b1/b2, so their own x-axis/data never
+// changes when the user switches the 3D view's own Time Scale (Ben:
+// "change the diagrams on the right such that they always use the Model
+// Number data and do not switch to Log->End or Linear even if the user
+// selects those in the drop down"). Falls back to whatever IS available
+// (resolveDiagramBundle's own fallback) for a dataset with no
+// model_number variant at all (or a legacy, single-variant bundle) -
+// same bundle b1/b2 would have resolved to in that case, so the
+// diagrams simply behave as before for that data.
+let diagramBundle1 = null, diagramBundle2 = null;
 let frame = 0;
 let playing = false;
 let playTimer = null;
@@ -146,6 +206,20 @@ if (import.meta.env.DEV) window.__debugHandleFiles = (fileList) => handleFiles(f
 // Built-in example bundles, served as static assets from public/examples/
 // (see index.html's own data-url/data-filename attributes) - lets a user
 // try the app without having a .tulips3dweb of their own yet.
+//
+// Downloaded bytes are kept in-memory per data-url (Ben: switching
+// resolution/example and then back to a big one shouldn't re-download it)
+// for the lifetime of the page - a reload still re-fetches, same as any
+// normal browser cache. Caching the raw bytes (not the parsed bundle
+// returned by loadBundle) keeps this low-risk: handleFiles/loadBundle run
+// exactly as before on every click, just skipping the network fetch when
+// cached, so there's no risk of two loads sharing mutable parsed state.
+// Memory cost is the tradeoff: every distinct example resolution the user
+// has ever clicked this session stays resident (up to ~570MB each for the
+// "High" tier) - acceptable since this only grows from the user's own
+// deliberate clicks, never automatically.
+const bundleByteCache = new Map();
+
 function setupStandardBundleButtons() {
   for (const btn of document.querySelectorAll("#standard-bundles button[data-url]")) {
     const label = btn.querySelector(".btn-label");
@@ -154,55 +228,84 @@ function setupStandardBundleButtons() {
     const setFill = (pct) => { fill.style.width = `${Math.min(Math.max(pct, 0), 100)}%`; };
 
     btn.addEventListener("click", async () => {
-      btn.disabled = true;
+      // Disable every bundle button (not just this one) immediately, so a
+      // second click elsewhere can't start its own concurrent download
+      // while this one is still fetching/unpacking (see loadGeneration's
+      // doc comment for the state-corruption risk that would otherwise
+      // follow) - re-enabled in this handler's own finally below,
+      // regardless of how it ends (success, error, or abandoned below).
+      setBundleLoadingUIEnabled(false);
+      // Captured BEFORE the download starts (unlike handleFiles' own
+      // myGeneration, captured only once the download has already
+      // finished) - this is the one load-generation token that actually
+      // spans the whole fetch, so btnReload bumping loadGeneration mid-
+      // download is visible to the checks below, not just to a check
+      // that only runs after the download is already done.
+      const myGeneration = ++loadGeneration;
       setFill(0);
       try {
-        const res = await fetch(`${import.meta.env.BASE_URL}${btn.dataset.url}`);
-        if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+        const url = btn.dataset.url;
+        let bytes = bundleByteCache.get(url);
+        if (!bytes) {
+          const res = await fetch(`${import.meta.env.BASE_URL}${url}`);
+          if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 
-        // Some of these bundles are hundreds of MB (the binary example is
-        // ~500MB) - stream the body manually so real download progress
-        // can be shown instead of a button that just sits on "Loading…"
-        // for however long the transfer takes. The download is the one
-        // phase that's actually visible mid-flight: unzipping data.bin
-        // and building the scene afterwards are CPU-bound synchronous
-        // work that blocks the main thread solid (confirmed: even a
-        // tight setInterval poll can't get a single tick in during the
-        // ~1-1.5s unzip of a 570MB payload), so there's no point trying
-        // to animate a sub-progress bar through that part - it would
-        // never get painted. "Unpacking…" just communicates that the
-        // (real, unavoidable) pause after 100% download is expected.
-        //
-        // Chunks are merged into one plain Uint8Array, NOT a Blob/File -
-        // confirmed Chrome throws NotReadableError reading back a Blob's
-        // own .arrayBuffer() once it's hundreds of MB (reproduced in
-        // isolation: fails purely on total size, even for a single
-        // contiguous piece, not on chunk count) - see handleFiles' own
-        // comment on the { name, bytes } shape this produces.
-        const total = Number(res.headers.get("content-length")) || 0;
-        const reader = res.body.getReader();
-        const chunks = [];
-        let received = 0;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          received += value.length;
-          if (total) {
-            const frac = received / total;
-            setFill(frac * 100);
-            label.textContent = `Downloading… ${Math.round(frac * 100)}%`;
-          } else {
-            label.textContent = `Downloading… ${(received / 1e6).toFixed(0)} MB`;
+          // Some of these bundles are hundreds of MB (the binary example is
+          // ~500MB) - stream the body manually so real download progress
+          // can be shown instead of a button that just sits on "Loading…"
+          // for however long the transfer takes. The download is the one
+          // phase that's actually visible mid-flight: unzipping data.bin
+          // and building the scene afterwards are CPU-bound synchronous
+          // work that blocks the main thread solid (confirmed: even a
+          // tight setInterval poll can't get a single tick in during the
+          // ~1-1.5s unzip of a 570MB payload), so there's no point trying
+          // to animate a sub-progress bar through that part - it would
+          // never get painted. "Unpacking…" just communicates that the
+          // (real, unavoidable) pause after 100% download is expected.
+          //
+          // Chunks are merged into one plain Uint8Array, NOT a Blob/File -
+          // confirmed Chrome throws NotReadableError reading back a Blob's
+          // own .arrayBuffer() once it's hundreds of MB (reproduced in
+          // isolation: fails purely on total size, even for a single
+          // contiguous piece, not on chunk count) - see handleFiles' own
+          // comment on the { name, bytes } shape this produces.
+          const total = Number(res.headers.get("content-length")) || 0;
+          const reader = res.body.getReader();
+          const chunks = [];
+          let received = 0;
+          for (;;) {
+            // btnReload (or a different button/file winning the race at
+            // handleFiles' own isLoadingBundle guard) invalidated this
+            // attempt mid-download - stop pulling more chunks and bail
+            // out without ever reaching handleFiles, rather than finish
+            // downloading hundreds of MB just to throw them away one
+            // line later.
+            if (myGeneration !== loadGeneration) { reader.cancel().catch(() => {}); return; }
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.length;
+            if (total) {
+              const frac = received / total;
+              setFill(frac * 100);
+              label.textContent = `Downloading… ${Math.round(frac * 100)}%`;
+            } else {
+              label.textContent = `Downloading… ${(received / 1e6).toFixed(0)} MB`;
+            }
           }
+          bytes = new Uint8Array(received);
+          let offset = 0;
+          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+          bundleByteCache.set(url, bytes);
         }
-        const bytes = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+        // Same staleness check as inside the download loop above, for the
+        // already-cached (no loop at all) path, and as a final check for
+        // the just-downloaded path too.
+        if (myGeneration !== loadGeneration) return;
 
         setFill(100);
         label.textContent = "Unpacking…";
-        await handleFiles([{ name: btn.dataset.filename, _tulipsBytes: bytes }]);
+        await handleFiles([{ name: btn.dataset.filename, _tulipsBytes: bytes }], myGeneration);
       } catch (err) {
         console.error("[standard bundle] failed to load:", err);
         alert(`Failed to load example: ${err.message}`);
@@ -210,6 +313,7 @@ function setupStandardBundleButtons() {
         btn.disabled = false;
         label.textContent = originalText;
         setFill(0);
+        setBundleLoadingUIEnabled(true);
       }
     });
   }
@@ -244,15 +348,39 @@ function tooLargeForBrowserMessage(name, sizeBytes) {
   );
 }
 
-async function handleFiles(fileList) {
+// externalGeneration: passed by setupStandardBundleButtons, which already
+// captured its OWN loadGeneration token before starting its (possibly
+// long) download - using that one here instead of bumping a fresh one
+// means a btnReload click mid-download is still honored below, even
+// though the download itself happened entirely before this call. Omitted
+// (and bumped fresh here instead) for the drag/drop and <input type=file>
+// callers, whose whole load - unlike the button path - happens entirely
+// inside this function with no separate pre-call phase to go stale during.
+async function handleFiles(fileList, externalGeneration) {
   const files = Array.from(fileList).filter((f) => f.name.endsWith(".tulips3dweb"));
   if (files.length === 0) return;
 
+  // Bail out (rather than overlap) if a previous call is still in flight -
+  // UI-level disabling (setBundleLoadingUIEnabled) should normally prevent
+  // this from even being reachable, but drag/drop isn't gated by `disabled`
+  // the way the file input and buttons are, so this is the real guard.
+  if (isLoadingBundle) {
+    console.warn("[handleFiles] ignoring: a bundle load is already in progress");
+    return;
+  }
+  isLoadingBundle = true;
+  setBundleLoadingUIEnabled(false);
+  const myGeneration = externalGeneration ?? ++loadGeneration;
+
+  try {
   for (const f of files) {
     if (typeof f.size === "number" && f.size > LARGE_FILE_WARNING_BYTES) {
       alert(tooLargeForBrowserMessage(f.name, f.size));
       return;
     }
+  }
+  if (files.length > 2) {
+    alert(`${files.length} files dropped, but only the first 2 are used (TULIPS-3D-WEB shows at most one star, or a binary's two stars, per bundle).`);
   }
   // Accepts real File objects (drag/drop, <input type=file>) as before, or
   // a plain { name, _tulipsBytes: Uint8Array } produced by the example-
@@ -299,6 +427,10 @@ async function handleFiles(fileList) {
   } finally {
     animationPaused = false;
   }
+  // A newer load (another button/file, or btnReload bumping loadGeneration)
+  // started while the above was downloading/unpacking - discard this one
+  // silently rather than clobbering whatever that newer call already did.
+  if (myGeneration !== loadGeneration) return;
   rawBundles = loaded;
   if (import.meta.env.DEV) window.__debugRawBundles = rawBundles; // dev-only hook for tools/debug_*.mjs
 
@@ -341,16 +473,48 @@ async function handleFiles(fileList) {
 
   // Only a combined bundle (Ben: "bundle the linear, log_to_end and
   // model_number data ... into one tulips3dweb bundle and give the user
-  // ... the choice") has more than one time_scale_type to choose between
-  // at all - the dropdown is hidden entirely for a legacy single-
-  // time_scale_type bundle, nothing to pick.
+  // ... the choice") can have more than one time_scale_type to choose
+  // between - a legacy (format_version 1) bundle always has exactly one,
+  // its own top-level manifest.time_scale_type. Either way, show the
+  // section: with a real choice, the dropdown; with just the one, a
+  // plain label in its place saying which time scale is actually loaded
+  // (Ben: "could you mention which time scale is present and loaded from
+  // the data?") rather than hiding the section with no indication at all.
   const combined = rawBundles.find((b) => b.isCombined);
-  timeScaleSection.classList.toggle("hidden", !combined);
-  if (combined && !combined.timeScaleTypes.includes(timeScaleSelect.value)) {
-    timeScaleSelect.value = combined.timeScaleTypes.includes("log_to_end") ? "log_to_end" : combined.timeScaleTypes[0];
+  // A legacy (format_version 1) load can be ONE file, or TWO separate
+  // per-star files (rawBundles.length === 2, see resolveBundle's binary
+  // branch below) - each star's own bundle carries its own
+  // manifest.time_scale_type independently, with nothing enforcing they
+  // match. Dedupe via Set so the common (matching, or single-file) case
+  // still shows just the one type; a genuine mismatch shows both rather
+  // than silently reporting only rawBundles[0]'s (star 1's) value while
+  // star 2 might actually be a different time_scale_type entirely.
+  const availableTimeScaleTypes = combined
+    ? combined.timeScaleTypes
+    : [...new Set(rawBundles.map((b) => b.manifest.time_scale_type))];
+  // Only a combined bundle's dropdown is ever actually selectable
+  // (resolveBundle ignores timeScaleSelect.value entirely for a non-
+  // combined bundle) - a legacy load always shows the label, even in the
+  // 2-distinct-types mismatch case above, since there's no real menu of
+  // options to switch between.
+  const hasTimeScaleChoice = !!combined && availableTimeScaleTypes.length > 1;
+  timeScaleSection.classList.remove("hidden");
+  timeScaleSelect.classList.toggle("hidden", !hasTimeScaleChoice);
+  timeScaleLabel.classList.toggle("hidden", hasTimeScaleChoice);
+  if (hasTimeScaleChoice) {
+    if (!availableTimeScaleTypes.includes(timeScaleSelect.value)) {
+      timeScaleSelect.value = availableTimeScaleTypes.includes("log_to_end") ? "log_to_end" : availableTimeScaleTypes[0];
+    }
+  } else {
+    if (combined) timeScaleSelect.value = availableTimeScaleTypes[0];
+    timeScaleLabel.textContent = availableTimeScaleTypes.map(timeScaleDisplayName).join(" / ");
   }
 
   applyTimeScaleSelection(false);
+  } finally {
+    isLoadingBundle = false;
+    setBundleLoadingUIEnabled(true);
+  }
 }
 
 /** Reads a raw (unresolved) loadBundle() result's own point_mass_index -
@@ -372,6 +536,14 @@ function getPointMassIndex(raw) {
   return raw.manifest.point_mass_index ?? 0;
 }
 
+/** The exact same display text #time-scale-select's own <option> shows
+ * for a given time_scale_type value - reused for #time-scale-label so the
+ * two never drift apart. Falls back to the raw value itself if it's ever
+ * something the static <option> list doesn't know about. */
+function timeScaleDisplayName(ts) {
+  return timeScaleSelect.querySelector(`option[value="${ts}"]`)?.textContent ?? ts;
+}
+
 /** Resolves one raw loadBundle() result down to the plain
  * { manifest, getArray, getDataT } shape every view class expects - a
  * combined bundle needs an explicit (time_scale_type, star) selection
@@ -381,6 +553,55 @@ function resolveBundle(raw, starNr) {
   return raw.isCombined ? raw.getVariant(timeScaleSelect.value, starNr) : raw;
 }
 
+/** Same idea as resolveBundle, but ALWAYS at the "model_number"
+ * time_scale_type (falling back to whichever variant IS available if
+ * that one isn't) regardless of timeScaleSelect.value - see
+ * diagramBundle1/diagramBundle2's own doc comment for why. */
+function resolveDiagramBundle(raw, starNr) {
+  if (!raw.isCombined) return raw; // only one variant exists at all - nothing to pin
+  const ts = raw.timeScaleTypes.includes("model_number") ? "model_number" : raw.timeScaleTypes[0];
+  return raw.getVariant(ts, starNr);
+}
+
+/** Shared star1/star2-from-rawBundles resolution logic - which of
+ * rawBundles[0]/[1] is star 1 vs star 2 (or whether there's a second
+ * real star at all) depends only on isBinaryCapable/rawBundles.length/
+ * binary_nr, never on which `resolverFn` (resolveBundle or
+ * resolveDiagramBundle) is used to actually read each one's data out -
+ * so both applyTimeScaleSelection's own b1/b2 (follows the Time Scale
+ * dropdown) and its diagramBundle1/diagramBundle2 (pinned - see that
+ * pair's own doc comment) run this exact same branching, just with a
+ * different resolver. */
+function resolveStarPair(resolverFn) {
+  let x1, x2 = null;
+  if (isBinaryCapable) {
+    if (rawBundles.length === 2) {
+      // Two separate (legacy) files: figure out which is star1 vs star2
+      // via binary_nr if present, else fall back to upload order.
+      const resolvedA = resolverFn(rawBundles[0], 1);
+      const resolvedB = resolverFn(rawBundles[1], 2);
+      [x1, x2] = resolvedA.manifest.binary_nr === 2
+        ? [resolverFn(rawBundles[1], 1), resolverFn(rawBundles[0], 2)]
+        : [resolvedA, resolvedB];
+    } else if (rawBundles[0].isBinary) {
+      // One combined binary bundle, both real stars: both come from the
+      // SAME raw bundle, just resolved with a different starNr.
+      x1 = resolverFn(rawBundles[0], 1);
+      x2 = resolverFn(rawBundles[0], 2);
+    } else {
+      // One real star plus a MESA point-mass companion
+      // (pointMassCompanionIndex !== 0) - there is no second real bundle
+      // to resolve at all; x2 stays null and BinaryView synthesizes the
+      // companion itself from this one real star's own data (see
+      // buildViews's own point-mass branch).
+      x1 = resolverFn(rawBundles[0], 1);
+    }
+  } else {
+    x1 = resolverFn(rawBundles[0], 1);
+  }
+  return [x1, x2];
+}
+
 /** Re-resolves `rawBundles` for whatever the Time Scale dropdown
  * currently says (or, for a legacy bundle, just resolves it as-is) and
  * (re)builds the views from scratch - shared by a fresh file load
@@ -388,7 +609,10 @@ function resolveBundle(raw, starNr) {
  * Binary first same as always) and the Time Scale dropdown's own change
  * handler (`preserveMode=true`, so switching time_scale_type on an
  * already-loaded dataset doesn't unexpectedly flip the user from
- * whichever view they were already looking at). */
+ * whichever view they were already looking at). Also re-resolves
+ * diagramBundle1/diagramBundle2 (always "model_number", independent of
+ * the dropdown - see their own doc comment) so the sidebar diagrams stay
+ * pinned even though the 3D view's own b1/b2 just changed. */
 function applyTimeScaleSelection(preserveMode) {
   if (rawBundles.length === 0) return;
 
@@ -397,32 +621,8 @@ function applyTimeScaleSelection(preserveMode) {
   binaryView?.dispose(); binaryView = null;
   labelLayer.innerHTML = "";
 
-  let b1, b2 = null;
-  if (isBinaryCapable) {
-    if (rawBundles.length === 2) {
-      // Two separate (legacy) files: figure out which is star1 vs star2
-      // via binary_nr if present, else fall back to upload order.
-      const resolvedA = resolveBundle(rawBundles[0], 1);
-      const resolvedB = resolveBundle(rawBundles[1], 2);
-      [b1, b2] = resolvedA.manifest.binary_nr === 2
-        ? [resolveBundle(rawBundles[1], 1), resolveBundle(rawBundles[0], 2)]
-        : [resolvedA, resolvedB];
-    } else if (rawBundles[0].isBinary) {
-      // One combined binary bundle, both real stars: both come from the
-      // SAME raw bundle, just resolved with a different starNr.
-      b1 = resolveBundle(rawBundles[0], 1);
-      b2 = resolveBundle(rawBundles[0], 2);
-    } else {
-      // One real star plus a MESA point-mass companion
-      // (pointMassCompanionIndex !== 0) - there is no second real bundle
-      // to resolve at all; b2 stays null and BinaryView synthesizes the
-      // companion itself from this one real star's own data (see
-      // buildViews's own point-mass branch).
-      b1 = resolveBundle(rawBundles[0], 1);
-    }
-  } else {
-    b1 = resolveBundle(rawBundles[0], 1);
-  }
+  const [b1, b2] = resolveStarPair(resolveBundle);
+  [diagramBundle1, diagramBundle2] = resolveStarPair(resolveDiagramBundle);
 
   buildViews(b1, b2, preserveMode, pointMassCompanionIndex);
 }
@@ -538,6 +738,65 @@ function updateRotationTracks(b1, b2, pointMassIndex = 0) {
   rotationDiagramSection.classList.toggle("hidden", !hasData);
 }
 
+/** This mesh slot's (1 or 2) own Schwarzschild radius (Rsun), across
+ * EVERY frame - see pointMassRadiusRsun's own docstring (binaryView.js)
+ * for the physics; `bundle` is always diagramBundle1 in practice (the
+ * one real star's own bundle still carries star_${slotNr}_mass for
+ * BOTH slots - see BinaryView's own sharedBundle doc), never a bundle
+ * that's itself the point mass (there isn't one). */
+function schwarzschildRadiusSeries(bundle, slotNr) {
+  const tRes = bundle.manifest.t_resolution;
+  const out = new Float32Array(tRes);
+  for (let f = 0; f < tRes; f++) out[f] = pointMassRadiusRsun(bundle, slotNr, f);
+  return out;
+}
+
+/** Feeds the radius-vs-time diagram (Ben: "add another diagram on the
+ * right that shows the radius (using the radius set in the profile
+ * view) of the stars as a function of frame; in the binary view just
+ * Rsun" - later: "always use the Model Number data"). Like the other
+ * four diagrams, this reads diagramBundle1/diagramBundle2 (pinned to
+ * "model_number", not whatever the 3D view's own Time Scale dropdown
+ * says), but UNLIKE them it isn't built once per load in buildViews -
+ * its Y-UNIT still depends on the CURRENTLY ACTIVE mode (Profile mode
+ * shows whatever the pie's own outer edge currently renders as,
+ * following the Radial Scale dropdown; Binary mode always shows true
+ * physical Rsun, the same quantity BinaryView itself always renders
+ * stars at - it has no Radial Scale control at all), so this needs
+ * re-running from several different places (every mode switch, every
+ * Radial Scale change, not just on load) that don't all have a
+ * diagramBundle1/2 pair of their own handy - reads module state
+ * directly instead of taking parameters, for that reason. */
+function updateRadiusTracks() {
+  if (mode === "profile" && profileView) {
+    radiusDiagram.setYAxisLabel(RADIUS_Y_AXIS_LATEX[radialScaleSelect.value] ?? RADIUS_Y_AXIS_LATEX.RSUN);
+    const tracks = diagramBundle2
+      ? [
+          { radius: outerRadiusSeriesForBundle(diagramBundle1, radialScaleSelect.value), color: HR_COLOR_M1, label: "M1" },
+          { radius: outerRadiusSeriesForBundle(diagramBundle2, radialScaleSelect.value), color: HR_COLOR_M2, label: "M2" },
+        ]
+      : [{ radius: outerRadiusSeriesForBundle(diagramBundle1, radialScaleSelect.value), color: HR_COLOR_SINGLE, label: pointMassCompanionIndex === 1 ? "M2" : "M1" }];
+    const hasData = radiusDiagram.setTracks(tracks);
+    radiusDiagramSection.classList.toggle("hidden", !hasData);
+  } else if (mode === "binary" && binaryView) {
+    radiusDiagram.setYAxisLabel(RADIUS_Y_AXIS_LATEX.RSUN);
+    // A point-mass slot has no bundle of its own at all - its radius
+    // comes from diagramBundle1 (the one real star) regardless of
+    // which slot NUMBER that real star actually is.
+    const radiusSlot = (slotNr) => slotNr === pointMassCompanionIndex
+      ? schwarzschildRadiusSeries(diagramBundle1, slotNr)
+      : outerRadiusSeriesForBundle(slotNr === 1 ? diagramBundle1 : diagramBundle2, "RSUN");
+    const tracks = [
+      { radius: radiusSlot(1), color: HR_COLOR_M1, label: "M1" },
+      { radius: radiusSlot(2), color: HR_COLOR_M2, label: "M2" },
+    ];
+    const hasData = radiusDiagram.setTracks(tracks);
+    radiusDiagramSection.classList.toggle("hidden", !hasData);
+  } else {
+    radiusDiagramSection.classList.add("hidden");
+  }
+}
+
 /** Shows the "MESA Profile" panel's Rotation Arrow toggle only for a
  * dataset that actually has omega_surf (same presence check
  * ProfileView/BinaryView already use to decide whether to build an
@@ -565,65 +824,90 @@ function updateRotationArrowVisibility(pv) {
  * for a genuine two-real-star binary; null for both a plain single star
  * (pointMassIndex also 0) and a real star plus a MESA point-mass
  * companion (pointMassIndex 1 or 2, distinguishing the two). */
+/** Syncs a freshly constructed ProfileView/BinaryProfileView's own
+ * defaults into the sidebar controls that display/drive it - profile-
+ * select is rebuilt from scratch right before this by populateProfileDropdown
+ * so it can't go stale on its own, but radial-scale-select is a fixed,
+ * never-rebuilt set of options whose displayed value otherwise silently
+ * survives from whatever a previous dataset left it at while a fresh
+ * view always starts at its own hardcoded "MASS" default - that mismatch
+ * was a real reported bug (dropdown reads "Enclosed Mass" for a brand
+ * new load, but the star actually renders in Rsun mode until the user
+ * re-picks it). Shared by all three buildViews() branches (single star,
+ * two-real-star binary, point-mass), which previously repeated this
+ * identically. */
+function syncProfileControlsToView(pv) {
+  profileSelect.value = pv.colorMode;
+  updateProfileColorLegend(profileColorLegend, pv.colorMode, luts, pv);
+  updateRotationArrowVisibility(pv);
+  radialScaleSelect.value = "MASS";
+  pv.setRadialMode("MASS");
+  pv.setShowRadiusAxis(showRadiusAxis.checked);
+}
+
+/** Syncs a freshly constructed BinaryView to whatever every binary-only
+ * sidebar checkbox already displays - each one defaults internally to
+ * its own hardcoded value regardless of what the checkbox currently
+ * shows (which, like radial-scale-select above, can be left toggled
+ * from a previous load in the same page session). Without this, a
+ * freshly built BinaryView would silently mismatch the sidebar until the
+ * user re-touched each checkbox - a real reported bug for the Roche-lobe
+ * droplets case ("Default the Solid Droplets are ticked, but do not
+ * show") that would otherwise recur for every other toggle here too.
+ * Shared by both buildViews() branches that construct a BinaryView
+ * (two-real-star binary and point-mass), which previously repeated this
+ * identically. */
+function applyBinaryViewToggleState(view) {
+  view.setRocheLobesVisible(showRochelobes.checked);
+  view.setRocheLobeDroplets(showRochelobeDroplets.checked);
+  view.setShowPotentialGrid(showPotentialGrid.checked);
+  view.setPotentialSurfaceWireframe(potentialGridWireframe.checked);
+  view.setDonorAccretorLineVisible(showDonorAccretorLine.checked);
+  view.setMassTransferParticlesVisible(showMassTransferParticles.checked);
+  view.setShowOrigin(showOrigin.checked);
+  view.setShowOrbitPaths(showOrbitPaths.checked);
+  view.setShowLPoints(showLPoints.checked);
+  view.setShowRotationArrows(showRotationArrows.checked);
+  view.setShowRadiusAxes(showRadiusAxes.checked);
+  view.setRotateAroundCM(rotateAroundCM.checked);
+}
+
 function buildViews(b1, b2, preserveMode, pointMassIndex = 0) {
   const binaryCapableHere = !!b2 || pointMassIndex !== 0;
   mode = preserveMode ? mode : (binaryCapableHere ? "binary" : "profile");
   modeBinaryBtn.disabled = !binaryCapableHere;
-  updateHRTracks(b1, b2);
-  updateCoreBurningTracks(b1, b2);
-  updateMassTransferTracks(b1, b2, pointMassIndex);
-  updateRotationTracks(b1, b2, pointMassIndex);
+  // The M1/M2 label toggle is shared between BinaryView and
+  // BinaryProfileView's own label sets (see makeStarLabelsFor/
+  // updateLabelPositions), so - unlike the rest of #binary-controls -
+  // it needs to stay reachable in BOTH modes, not just Binary mode
+  // (Ben: "the M1 and M2 labels can not be turned on/off in the profile
+  // view" - the checkbox existed and already worked, it just lived
+  // inside the Binary-mode-only sidebar section). Only a real two-star
+  // binary (b2 truthy) ever has a BinaryProfileView label set at all
+  // (see buildViews's own b2 branch below) - a point-mass companion's
+  // Profile mode is just the one real star with no M1/M2 distinction to
+  // label, so the section stays hidden there, same as for a plain
+  // single star.
+  starLabelsSection.classList.toggle("hidden", !b2);
+  // diagramBundle1/diagramBundle2 (NOT this function's own b1/b2 - see
+  // their own doc comment), so these five sidebar diagrams stay pinned
+  // to "model_number" regardless of whichever time_scale_type the 3D
+  // view itself is currently showing.
+  updateHRTracks(diagramBundle1, diagramBundle2);
+  updateCoreBurningTracks(diagramBundle1, diagramBundle2);
+  updateMassTransferTracks(diagramBundle1, diagramBundle2, pointMassIndex);
+  updateRotationTracks(diagramBundle1, diagramBundle2, pointMassIndex);
 
   if (!binaryCapableHere) {
     profileView = new ProfileView(rig.scene, b1, luts);
     if (import.meta.env.DEV) window.__debugProfileView = profileView; // dev-only hook for tools/debug_*.mjs
     populateProfileDropdown(profileView);
-    // profile-select is rebuilt from scratch above, but its selected
-    // option still defaults to whichever <option> happens to be first in
-    // that fresh DOM list - not necessarily the "en" default the
-    // ProfileView itself just picked (see profileView.js's own
-    // colorMode default) - so sync it explicitly.
-    profileSelect.value = profileView.colorMode;
-    updateProfileColorLegend(profileColorLegend, profileView.colorMode, luts, profileView);
-    updateRotationArrowVisibility(profileView);
-    // Unlike profile-select (rebuilt from scratch above, so it can't go
-    // stale), radial-scale-select is a fixed, never-rebuilt set of
-    // options - its displayed value silently survives from whatever a
-    // previous dataset left it at, while a freshly constructed
-    // ProfileView always starts at its own hardcoded "MASS" default.
-    // That mismatch is exactly the reported bug (dropdown reads
-    // "Enclosed Mass" for a brand new load, but the star actually
-    // renders in Rsun mode until the user re-picks it) - force both
-    // back to the same known default together on every load.
-    radialScaleSelect.value = "MASS";
-    profileView.setRadialMode("MASS");
+    syncProfileControlsToView(profileView);
     setTimeRange(b1.manifest.t_resolution);
   } else if (b2) {
     binaryView = new BinaryView(rig.scene, b1, b2, luts);
     if (import.meta.env.DEV) window.__debugBinaryView = binaryView; // dev-only hook for tools/debug_*.mjs scripts
-    binaryView.setRocheLobesVisible(showRochelobes.checked);
-    // A freshly constructed BinaryView always defaults internally to the
-    // wireframe material (showDroplets=false), regardless of whatever
-    // the "Solid droplets" checkbox currently displays (which, like
-    // radial-scale-select above, can be left checked from a previous
-    // load in the same page session) - without this sync call the two
-    // stayed mismatched until the user toggled the checkbox off and
-    // back on (a real bug reported: "Default the Solid Droplets are
-    // ticked, but do not show").
-    binaryView.setRocheLobeDroplets(showRochelobeDroplets.checked);
-    binaryView.setShowPotentialGrid(showPotentialGrid.checked);
-    binaryView.setPotentialSurfaceWireframe(potentialGridWireframe.checked);
-    binaryView.setDonorAccretorLineVisible(showDonorAccretorLine.checked);
-    binaryView.setMassTransferParticlesVisible(showMassTransferParticles.checked);
-    binaryView.setShowOrigin(showOrigin.checked);
-    binaryView.setShowOrbitPaths(showOrbitPaths.checked);
-    binaryView.setShowLPoints(showLPoints.checked);
-    binaryView.setShowRotationArrows(showRotationArrows.checked);
-    // Same checkbox-staleness class of bug as above: sync the freshly
-    // constructed BinaryView to whatever this checkbox already
-    // displays, rather than letting it silently sit at its own
-    // hardcoded default until the user re-touches it.
-    binaryView.setRotateAroundCM(rotateAroundCM.checked);
+    applyBinaryViewToggleState(binaryView);
     makeStarLabelsFor(binaryView);
     makeMarkerLabelsFor(binaryView);
 
@@ -637,11 +921,7 @@ function buildViews(b1, b2, preserveMode, pointMassIndex = 0) {
     profileView = new BinaryProfileView(rig.scene, b1, b2, luts);
     if (import.meta.env.DEV) window.__debugProfileView = profileView; // dev-only hook for tools/debug_*.mjs
     populateProfileDropdown(profileView);
-    profileSelect.value = profileView.colorMode; // see single-file branch's own comment above
-    updateProfileColorLegend(profileColorLegend, profileView.colorMode, luts, profileView);
-    updateRotationArrowVisibility(profileView);
-    radialScaleSelect.value = "MASS";
-    profileView.setRadialMode("MASS");
+    syncProfileControlsToView(profileView);
     makeStarLabelsFor(profileView);
 
     setTimeRange(b1.manifest.t_resolution);
@@ -659,11 +939,7 @@ function buildViews(b1, b2, preserveMode, pointMassIndex = 0) {
     profileView = new ProfileView(rig.scene, b1, luts);
     if (import.meta.env.DEV) window.__debugProfileView = profileView; // dev-only hook for tools/debug_*.mjs
     populateProfileDropdown(profileView);
-    profileSelect.value = profileView.colorMode; // see single-file branch's own comment above
-    updateProfileColorLegend(profileColorLegend, profileView.colorMode, luts, profileView);
-    updateRotationArrowVisibility(profileView);
-    radialScaleSelect.value = "MASS";
-    profileView.setRadialMode("MASS");
+    syncProfileControlsToView(profileView);
 
     // pointMassIndex names which SLOT (1 or 2) has no real model - the
     // one real bundle b1 is passed in whichever OTHER slot it actually
@@ -678,17 +954,7 @@ function buildViews(b1, b2, preserveMode, pointMassIndex = 0) {
       pointMassIndex
     );
     if (import.meta.env.DEV) window.__debugBinaryView = binaryView; // dev-only hook for tools/debug_*.mjs scripts
-    binaryView.setRocheLobesVisible(showRochelobes.checked);
-    binaryView.setRocheLobeDroplets(showRochelobeDroplets.checked);
-    binaryView.setShowPotentialGrid(showPotentialGrid.checked);
-    binaryView.setPotentialSurfaceWireframe(potentialGridWireframe.checked);
-    binaryView.setDonorAccretorLineVisible(showDonorAccretorLine.checked);
-    binaryView.setMassTransferParticlesVisible(showMassTransferParticles.checked);
-    binaryView.setShowOrigin(showOrigin.checked);
-    binaryView.setShowOrbitPaths(showOrbitPaths.checked);
-    binaryView.setShowLPoints(showLPoints.checked);
-    binaryView.setShowRotationArrows(showRotationArrows.checked);
-    binaryView.setRotateAroundCM(rotateAroundCM.checked);
+    applyBinaryViewToggleState(binaryView);
     makeStarLabelsFor(binaryView);
     makeMarkerLabelsFor(binaryView);
 
@@ -860,6 +1126,7 @@ function setModeUI() {
   // with it), so this safely no-ops for that case.
   binaryView?.setVisible(mode === "binary");
   profileView?.setVisible?.(mode === "profile");
+  updateRadiusTracks();
 }
 
 // Every other prof_label is shown verbatim (matches this dropdown's own
@@ -870,6 +1137,7 @@ function setModeUI() {
 // composition" below.
 const PROFILE_LABEL_OVERRIDES = { mixing_type: "Mixing type", en: "Energy generation" };
 const CHEM_COLOR_MODE_LABEL = "Chemical composition";
+const ENERGY_MIXING_COLOR_MODE_LABEL = "Energy & Mixing";
 
 /** The exact same display text profileSelect's own <option> shows for a
  * given colorMode - reused for the color-legend heading too (Ben: "name
@@ -877,6 +1145,7 @@ const CHEM_COLOR_MODE_LABEL = "Chemical composition";
  * so the two can never drift out of sync. */
 function profileOptionLabel(colorMode) {
   if (colorMode === "__chem__") return CHEM_COLOR_MODE_LABEL;
+  if (colorMode === "__energy_mixing__") return ENERGY_MIXING_COLOR_MODE_LABEL;
   return PROFILE_LABEL_OVERRIDES[colorMode] ?? colorMode;
 }
 
@@ -890,6 +1159,15 @@ function populateProfileDropdown(pv) {
   if (pv.chemAbun) {
     const opt = document.createElement("option");
     opt.value = "__chem__"; opt.textContent = CHEM_COLOR_MODE_LABEL;
+    profileSelect.appendChild(opt);
+  }
+  // Colours by "en" (energy generation/loss) as normal, then marks the
+  // mixing-type zones on top (Ben: wants both shown together, like the
+  // reference diagram's filled energy contours with hatched mixing-zone
+  // overlays) - only offered when the dataset actually has both columns.
+  if (pv.profLabels.includes("en") && pv.profLabels.includes("mixing_type")) {
+    const opt = document.createElement("option");
+    opt.value = "__energy_mixing__"; opt.textContent = ENERGY_MIXING_COLOR_MODE_LABEL;
     profileSelect.appendChild(opt);
   }
 }
@@ -943,9 +1221,14 @@ function projectToScreen(worldPos) {
 let lastBinaryInfo = null;
 let lastProfileBinaryInfo = null;
 
-function positionLabel(el, worldPos) {
+// `pixelYOffset`: shifts the label upward in screen space by this many
+// CSS pixels after projection - purely 2D, so it clears the star's own
+// on-screen silhouette (whatever its actual 3D orientation/camera angle)
+// as long as the offset is at least that star's own apparent pixel
+// radius - see applyLabelPositions's own offsetAboveStar branch below.
+function positionLabel(el, worldPos, pixelYOffset = 0) {
   const p = projectToScreen(worldPos);
-  el.style.left = `${p.x}px`; el.style.top = `${p.y}px`;
+  el.style.left = `${p.x}px`; el.style.top = `${p.y - pixelYOffset}px`;
   el.style.visibility = p.visible ? "visible" : "hidden";
 }
 
@@ -985,14 +1268,40 @@ function apparentPixelRadius(worldPos, sceneRadius) {
 // regardless of the wedge's own Mass/Rsun/LogR radial mode - see
 // profileView.js's own docstring) - falling back to whichever is present
 // lets this same function serve both label sets.
-function applyLabelPositions(labels, info) {
+// LABEL_CLEARANCE_MARGIN_PX: extra headroom beyond the star/wedge's own
+// apparent on-screen radius before the label starts, so it reads as
+// clearly "beside" the shape rather than just grazing its edge.
+// MAX_LABEL_OFFSET_PX: apparentPixelRadius can blow up arbitrarily large
+// (or Infinity) at extreme zoom - capped so a pathological value can't
+// push the label wildly off-screen.
+const LABEL_CLEARANCE_MARGIN_PX = 14;
+const MAX_LABEL_OFFSET_PX = 300;
+
+/** `offsetAboveStar`: true shifts each label upward in screen space by
+ * that star's own apparent on-screen radius (plus a fixed clearance
+ * margin) instead of placing it exactly at the star's position - Ben:
+ * "in the profile view, can the labels be put just to the side of the
+ * pie shaped profile, such that it does not overlap with the profile".
+ * Used for BinaryProfileView's two side-by-side wedges, where the
+ * star's "position" is the wedge's own center - a label placed exactly
+ * there would sit right on top of the coloured profile data. Left false
+ * (the default) for BinaryView, where the label marking the star's
+ * actual orbital position is exactly the point. Purely a 2D screen-space
+ * shift post-projection, so it clears the star's whole on-screen
+ * silhouette regardless of the current camera angle - see
+ * positionLabel's own comment. */
+function applyLabelPositions(labels, info, offsetAboveStar = false) {
   if (!labels) return;
   const r1 = info.star1.renderedOuterRadius ?? info.star1.radiusRsun;
   const r2 = info.star2.renderedOuterRadius ?? info.star2.radiusRsun;
-  const tooSmall1 = apparentPixelRadius(info.star1.pos, r1) < TINY_STAR_LABEL_PX;
-  const tooSmall2 = apparentPixelRadius(info.star2.pos, r2) < TINY_STAR_LABEL_PX;
-  if (showStarLabels.checked || tooSmall1) positionLabel(labels.l1, info.star1.pos); else hideLabel(labels.l1);
-  if (showStarLabels.checked || tooSmall2) positionLabel(labels.l2, info.star2.pos); else hideLabel(labels.l2);
+  const px1 = apparentPixelRadius(info.star1.pos, r1);
+  const px2 = apparentPixelRadius(info.star2.pos, r2);
+  const tooSmall1 = px1 < TINY_STAR_LABEL_PX;
+  const tooSmall2 = px2 < TINY_STAR_LABEL_PX;
+  const offset1 = offsetAboveStar ? Math.min(px1, MAX_LABEL_OFFSET_PX) + LABEL_CLEARANCE_MARGIN_PX : 0;
+  const offset2 = offsetAboveStar ? Math.min(px2, MAX_LABEL_OFFSET_PX) + LABEL_CLEARANCE_MARGIN_PX : 0;
+  if (showStarLabels.checked || tooSmall1) positionLabel(labels.l1, info.star1.pos, offset1); else hideLabel(labels.l1);
+  if (showStarLabels.checked || tooSmall2) positionLabel(labels.l2, info.star2.pos, offset2); else hideLabel(labels.l2);
 }
 
 function hideLabelsOnly(labels) {
@@ -1030,17 +1339,54 @@ function updateLabelPositions() {
   else hideMarkerLabelsOnly(binaryView?._markerLabels);
 
   if (mode === "profile" && profileView?.isBinary && profileView._labels && lastProfileBinaryInfo) {
-    applyLabelPositions(profileView._labels, lastProfileBinaryInfo);
+    applyLabelPositions(profileView._labels, lastProfileBinaryInfo, true);
   } else {
     hideLabelsOnly(profileView?.isBinary ? profileView._labels : null);
   }
 }
 
+/** Converts the CURRENTLY ACTIVE frame (whatever time_scale_type the 3D
+ * view itself is showing right now) into the equivalent frame index
+ * within diagramBundle1's own pinned "model_number" time series, by
+ * matching real age (star_age, years) - the closest thing to an exact
+ * correspondence available (DataPrepTulips3D's own per-time_scale_type
+ * age_indices, which WOULD give an exact match, isn't exported to the
+ * web bundle at all - only the baked age array is). Used so the five
+ * sidebar diagrams' own vertical current-frame marker (Ben: "they
+ * should still indicate with the vertical line where the model in the
+ * view currently is") lands on the right point even though their own
+ * x-axis no longer follows the same frame numbering as the active view
+ * once the two time scales actually differ. A plain linear scan (not a
+ * binary search) - age is monotonic within one time_scale_type's own
+ * resampling, but a binary search would need to assume that; a scan is
+ * simple, correct regardless, and cheap at this project's usual
+ * t_resolution (a few hundred to a couple thousand frames), run once
+ * per frame tick. Falls back to the raw frame index unchanged if either
+ * bundle's own age data is missing, so the marker still shows
+ * SOMETHING rather than silently freezing at frame 0. */
+function computeDiagramFrame() {
+  if (!diagramBundle1) return frame;
+  const activeBundle = mode === "profile" && profileView ? profileView.bundle
+    : mode === "binary" && binaryView ? binaryView.sharedBundle
+    : null;
+  const activeAge = activeBundle?.getDataT("age")?.[frame];
+  const targetAge = diagramBundle1.getDataT("age");
+  if (activeAge === undefined || !targetAge) return frame;
+  let bestI = 0, bestDiff = Infinity;
+  for (let i = 0; i < targetAge.length; i++) {
+    const d = Math.abs(targetAge[i] - activeAge);
+    if (d < bestDiff) { bestDiff = d; bestI = i; }
+  }
+  return bestI;
+}
+
 function updateFrame() {
-  hrDiagram.update(frame);
-  coreBurningDiagram.update(frame);
-  massTransferDiagram.update(frame);
-  rotationDiagram.update(frame);
+  const diagramFrame = computeDiagramFrame();
+  hrDiagram.update(diagramFrame);
+  coreBurningDiagram.update(diagramFrame);
+  massTransferDiagram.update(diagramFrame);
+  rotationDiagram.update(diagramFrame);
+  radiusDiagram.update(diagramFrame);
   if (mode === "profile" && profileView) {
     const info = profileView.update(frame);
     timeReadout.textContent = `frame ${frame} / ${profileView.bundle.manifest.t_resolution - 1}`;
@@ -1118,13 +1464,46 @@ function animate() {
   updateLabelPositions();
 }
 
+/** Leaves whatever's currently loaded and shows the landing page
+ * (dropzone) again - shared by #btn-reload and the sidebar's own
+ * TULIPS-3D logo (Ben: "make the tulips3d logo in the views on the top
+ * left a link to the landing page"), so the two can never drift apart. */
+function goToLandingPage() {
+  // Invalidates any handleFiles() call still downloading/unpacking in
+  // the background (see loadGeneration's own doc comment) - without
+  // this, that stale call would otherwise finish moments later, flip
+  // dropzone/viewer visibility back, and rebuild the view, silently
+  // undoing this click.
+  loadGeneration++;
+  stopPlayback();
+  viewerEl.classList.add("hidden");
+  dropzone.classList.remove("hidden");
+  fileInput.value = "";
+}
+
 function wireUI() {
-  btnReload.addEventListener("click", () => {
-    stopPlayback();
-    viewerEl.classList.add("hidden");
-    dropzone.classList.remove("hidden");
-    fileInput.value = "";
-  });
+  btnReload.addEventListener("click", goToLandingPage);
+  // href="#" is just so this reads/behaves as a real link (hover cursor,
+  // middle-click-safe semantics, no JS-dependent dead anchor) - the
+  // actual navigation is this SPA's own view-toggle, not a real page
+  // load, so the default "jump to #" behaviour is suppressed.
+  logoHomeLink.addEventListener("click", (e) => { e.preventDefault(); goToLandingPage(); });
+  // Lets the 3D view reclaim a sidebar's own width when it's not needed
+  // (Ben: "a button... so that you can hide/show them") - the toggle
+  // buttons themselves live in #canvas-container, NOT inside the
+  // sidebars they control, so there's always a way to bring a hidden
+  // one back (see style.css's own .sidebar-toggle comment). resize()
+  // is called directly rather than waiting on a window "resize" event
+  // (sceneSetup.js's own listener) - hiding/showing a sidebar changes
+  // #canvas-container's own clientWidth without the BROWSER window
+  // itself resizing, so that event never fires on its own.
+  function toggleSidebar(panel, btn, openGlyph, closeGlyph) {
+    const nowHidden = panel.classList.toggle("hidden");
+    btn.textContent = nowHidden ? openGlyph : closeGlyph;
+    rig?.resize();
+  }
+  toggleSidebarLeftBtn.addEventListener("click", () => toggleSidebar(sidebarLeft, toggleSidebarLeftBtn, "❯", "❮"));
+  toggleSidebarRightBtn.addEventListener("click", () => toggleSidebar(sidebarRight, toggleSidebarRightBtn, "❮", "❯"));
   // The camera is only auto-fit once, right after loading a dataset
   // (see fitCameraToScene's own call site in handleFiles) - NOT on
   // every time-scrub, even though stellar radius can swing by 2+
@@ -1152,8 +1531,9 @@ function wireUI() {
     if (profileView) updateProfileColorLegend(profileColorLegend, profileSelect.value, luts, profileView);
     updateFrame();
   });
-  radialScaleSelect.addEventListener("change", () => { profileView?.setRadialMode(radialScaleSelect.value); updateFrame(); });
+  radialScaleSelect.addEventListener("change", () => { profileView?.setRadialMode(radialScaleSelect.value); updateRadiusTracks(); updateFrame(); });
   showRotationArrow.addEventListener("change", () => { profileView?.setShowArrow(showRotationArrow.checked); updateFrame(); });
+  showRadiusAxis.addEventListener("change", () => { profileView?.setShowRadiusAxis(showRadiusAxis.checked); updateFrame(); });
   useTeffColoring.addEventListener("change", () => { if (binaryView) binaryView.useTeffColoring = useTeffColoring.checked; updateFrame(); });
   rotateAroundCM.addEventListener("change", () => { binaryView?.setRotateAroundCM(rotateAroundCM.checked); updateFrame(); });
   // Zoom/pan are taken over by updateAutoCamera() every tick while this
@@ -1173,6 +1553,7 @@ function wireUI() {
   showOrbitPaths.addEventListener("change", () => binaryView?.setShowOrbitPaths(showOrbitPaths.checked));
   showLPoints.addEventListener("change", () => { binaryView?.setShowLPoints(showLPoints.checked); updateLabelPositions(); });
   showRotationArrows.addEventListener("change", () => { binaryView?.setShowRotationArrows(showRotationArrows.checked); updateFrame(); });
+  showRadiusAxes.addEventListener("change", () => { binaryView?.setShowRadiusAxes(showRadiusAxes.checked); updateFrame(); });
   showStarLabels.addEventListener("change", updateLabelPositions);
   // Unlike a time-scrub or colour-mode change (which deliberately never
   // re-fit the camera - see fitCameraToScene's own call site comment
